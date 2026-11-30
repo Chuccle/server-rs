@@ -57,7 +57,7 @@ tokio = { version = "1.52.3", features = [
     "sync",
     "time",
 ] }
-notify-debouncer-full = "0.7.0"
+notify-debouncer-full = "0.8.0"
 # Streams a file too large to hold resident off the handle the router opened.
 tokio-util = { version = "0.7.19", features = ["io"] }
 moka = {  version = "0.12.15", features = ["future"] }
