@@ -36,7 +36,7 @@ stats = ["logging"]
 axum = "0.8.9"
 dotenvy = { version = "0.15.7", optional = true }
 env_logger = { version = "0.11.10", optional = true }
-flatbuffers = "25.12.19"
+flatbuffers = "26.12.11"
 # Already in the tree via axum/hyper; naming them directly lets the cache hand
 # out refcounted response bodies and pre-render file headers.
 bytes = "1.11.1"
