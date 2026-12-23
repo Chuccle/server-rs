@@ -51,8 +51,6 @@ thiserror = "2.0.18"
 # a transitive dependency to switch them on is how a build breaks when an
 # unrelated crate drops a feature.
 tokio = { version = "1.52.3", features = [
-    "fs",
-    "io-util",
     "macros",
     "net",
     "rt-multi-thread",
@@ -60,11 +58,9 @@ tokio = { version = "1.52.3", features = [
     "time",
 ] }
 notify-debouncer-full = "0.8.0"
-# Streams a file too large to hold resident off the handle the router opened.
-tokio-util = { version = "0.7.19", features = ["io"] }
 moka = {  version = "0.12.15", features = ["future"] }
 # Already in the tree via axum/hyper; subtree listings look up a batch of
-# directories at once.
+# directories at once, and a streamed file is a stream of its chunks.
 futures-util = { version = "0.3.34", default-features = false, features = ["alloc"] }
 percent-encoding = "2.3.2"
 cap-std = "4.0.3"
@@ -74,10 +70,18 @@ cap-std = "4.0.3"
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.189"
 
+# Reads from the page cache without waiting; already in the tree via cap-std.
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = "1.1.4"
+
 # Lists a directory through the handle opened beneath the export root, where
 # cap-std would rebuild a pathname from it and list that instead.
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
+
+# musl's allocator takes one lock for every thread; see `BENCHMARKING.md`.
+[target.'cfg(target_env = "musl")'.dependencies]
+mimalloc = { version = "0.1.52", default-features = false }
 
 [dev-dependencies]
 tempfile = "3.27.0"
