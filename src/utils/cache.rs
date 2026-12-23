@@ -1123,10 +1123,10 @@ pub async fn handle_fs_events(events: &[notify_debouncer_full::DebouncedEvent], 
     let mut structural: HashSet<PathBuf> = HashSet::new();
 
     for event in events {
-        crate::log_trace!("Processing file watch event: {:?}", event);
+        log::trace!("Processing file watch event: {event:?}");
 
         if event.need_rescan() {
-            crate::log_warn!("File watch rescan flag received, dropping all cached state");
+            log::warn!("File watch rescan flag received, dropping all cached state");
             let generation = store.feed.begin();
             store.invalidate_all();
             store.feed.publish_reset(generation);
@@ -1149,7 +1149,7 @@ pub async fn handle_fs_events(events: &[notify_debouncer_full::DebouncedEvent], 
             }
 
             _ => {
-                crate::log_trace!("Unhandled event type: {:?}", event.kind);
+                log::trace!("Unhandled event type: {:?}", event.kind);
             }
         }
     }
