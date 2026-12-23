@@ -43,11 +43,10 @@
 //! not the one the client asked by.
 
 use crate::error::AppError;
-// See `crate::utils::hash` for why these caches do not use the default hasher.
 use crate::utils::feed::{Feed, Kind};
-use crate::utils::hash::RandomState;
 use crate::utils::{flat, meta::RawMeta, path};
 use bytes::Bytes;
+use foldhash::fast::RandomState;
 use futures_util::future::join_all;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -115,45 +114,13 @@ impl Default for Config {
     }
 }
 
-/// `u32` offsets are widened here rather than with `as`, which keeps the
-/// truncation lints happy. On a 64-bit target it compiles to nothing.
-#[inline]
-fn widen(value: u32) -> usize {
-    usize::try_from(value).unwrap_or(usize::MAX)
-}
-
-/// A scanned directory, laid out for the only two questions asked of it: "give
-/// me the whole listing" and "give me one child's metadata".
-///
-/// # Layout
-///
-/// Nothing here is a per-entry allocation. Names are one contiguous string
-/// addressed by a compressed-row offset array, and the lookup index is a dense
-/// sorted `u64` array so that a binary search walks a handful of sequential
-/// cache lines instead of chasing a string pointer at every probe.
-///
-/// `metas` stays row-major rather than being split field-by-field, because both
-/// of its access patterns want whole rows: a child lookup reads exactly one
-/// [`RawMeta`] (a single cache line), and the listing that reads every field of
-/// every row is encoded once here and never walked again. Splitting it would
-/// turn one cache line into four.
+/// A scanned directory: its listing as it is sent, and its children by name
+/// for looking one up.
 pub struct DirNode {
     listing: Bytes,
     own: RawMeta,
-
-    /// Child names concatenated in name order.
-    names: Box<str>,
-    /// `names[offsets[i]..offsets[i + 1]]` is child `i`. Length is `n + 1`.
-    offsets: Box<[u32]>,
-    /// Child metadata, in the same order as `offsets`.
-    metas: Box<[RawMeta]>,
-
-    /// Child name hashes in ascending order - the array the search actually
-    /// probes.
-    hashes: Box<[u64]>,
-    /// `slots[i]` is the child index whose name hashes to `hashes[i]`.
-    slots: Box<[u32]>,
-
+    /// In name order.
+    children: Box<[(Box<str>, RawMeta)]>,
     weight: u32,
 }
 
@@ -267,49 +234,16 @@ impl DirNode {
 
         let listing = flat::listing(&children);
 
-        let mut names = String::with_capacity(children.iter().map(|(name, _)| name.len()).sum());
-        let mut offsets = Vec::with_capacity(children.len() + 1);
-        let mut metas = Vec::with_capacity(children.len());
-        let mut index = Vec::with_capacity(children.len());
-
-        offsets.push(0);
-
-        for (position, (name, meta)) in children.iter().enumerate() {
-            names.push_str(name);
-            offsets.push(u32::try_from(names.len()).unwrap_or(u32::MAX));
-            metas.push(*meta);
-            index.push((
-                crate::utils::hash::name(name),
-                u32::try_from(position).unwrap_or(u32::MAX),
-            ));
-        }
-
-        // Sorting by hash lets the lookup binary-search a dense scalar array.
-        // Names stay in name order so the listing above is stable.
-        index.sort_unstable_by_key(|&(hash, _)| hash);
-
-        let mut hashes = Vec::with_capacity(index.len());
-        let mut slots = Vec::with_capacity(index.len());
-        for (hash, position) in index {
-            hashes.push(hash);
-            slots.push(position);
-        }
-
         let footprint = listing.len()
-            + names.len()
-            + offsets.len() * size_of::<u32>()
-            + metas.len() * size_of::<RawMeta>()
-            + hashes.len() * size_of::<u64>()
-            + slots.len() * size_of::<u32>();
+            + children
+                .iter()
+                .map(|child| size_of_val(child) + child.0.len())
+                .sum::<usize>();
 
         Ok(Self {
             listing,
             own: RawMeta::from_cap(&own_metadata),
-            names: names.into_boxed_str(),
-            offsets: offsets.into_boxed_slice(),
-            metas: metas.into_boxed_slice(),
-            hashes: hashes.into_boxed_slice(),
-            slots: slots.into_boxed_slice(),
+            children: children.into_boxed_slice(),
             weight: u32::try_from(footprint).unwrap_or(u32::MAX),
         })
     }
@@ -328,16 +262,13 @@ impl DirNode {
 
     /// How many entries the listing holds.
     #[inline]
-    pub fn entries(&self) -> usize {
-        self.metas.len()
+    pub const fn entries(&self) -> usize {
+        self.children.len()
     }
 
     /// Every child in name order, the order the listing holds them in.
     pub fn children(&self) -> impl Iterator<Item = (&str, RawMeta)> {
-        self.metas
-            .iter()
-            .enumerate()
-            .filter_map(|(child, meta)| Some((self.name_of(child)?, *meta)))
+        self.children.iter().map(|(name, meta)| (&**name, *meta))
     }
 
     /// The subdirectories in the order of the listing's `subdirectories`, so
@@ -354,29 +285,12 @@ impl DirNode {
     /// the on-disk spelling, so an exact comparison is correct even on
     /// case-insensitive filesystems.
     pub fn child(&self, name: &str) -> Option<RawMeta> {
-        let wanted = crate::utils::hash::name(name);
-        let mut probe = self.hashes.partition_point(|hash| *hash < wanted);
+        let position = self
+            .children
+            .binary_search_by(|(child, _)| (**child).cmp(name))
+            .ok()?;
 
-        // Equal hashes sit next to each other, so a collision costs a short
-        // forward scan. The name comparison is what settles it.
-        while self.hashes.get(probe) == Some(&wanted) {
-            let child = widen(*self.slots.get(probe)?);
-
-            if self.name_of(child) == Some(name) {
-                return self.metas.get(child).copied();
-            }
-
-            probe += 1;
-        }
-
-        None
-    }
-
-    fn name_of(&self, child: usize) -> Option<&str> {
-        let start = widen(*self.offsets.get(child)?);
-        let end = widen(*self.offsets.get(child + 1)?);
-
-        self.names.get(start..end)
+        self.children.get(position).map(|(_, meta)| *meta)
     }
 }
 

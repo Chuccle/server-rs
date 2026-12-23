@@ -196,7 +196,13 @@ performance exactly back to baseline. The lesson here: a syscall added to a
 "just in case" fast-path check is not free, and the fix was found by
 benchmarking the "no-op" case, not by reasoning about it.
 
-For cache-friendliness claims specifically (would the dense child index move
+`DirNode::child` is a binary search over the sorted children the listing was
+encoded from. It replaced a separate sorted array of name hashes, which was
+faster alone (8192 entries: about 60 ns against 125-155 ns) but made no
+difference that `store/warm/entry_metadata` could resolve, and cost every scan
+a second sort and four more arrays to keep in step.
+
+For cache-friendliness claims specifically (would a change move
 `cache-misses`), `perf stat -e cache-misses,...` is the right tool *if you have
 it* — see the limitation above.
 

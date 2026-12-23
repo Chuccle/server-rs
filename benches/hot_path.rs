@@ -17,12 +17,11 @@
 //! operations below. That is the main reason not to hand-roll `rdtsc` here.
 
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
-use server_rs::utils::{cache, flat, hash, meta::RawMeta, path};
+use server_rs::utils::{cache, flat, meta::RawMeta, path};
 use std::hint::black_box;
 
 /// Directory sizes worth distinguishing: fits in L1, spills to L2, spills to
-/// L3/memory. The child index change should show up as the gap between them
-/// narrowing.
+/// L3/memory.
 const SIZES: [usize; 3] = [16, 512, 8192];
 
 fn populated_dir(entries: usize) -> tempfile::TempDir {
@@ -63,33 +62,7 @@ fn bench_normalize(c: &mut Criterion) {
     group.finish();
 }
 
-/// Two of these run per request, on paths of roughly this length.
-fn bench_hash(c: &mut Criterion) {
-    let mut group = c.benchmark_group("hash");
-
-    for length in [8usize, 32, 128] {
-        let key = "a".repeat(length);
-
-        group.throughput(Throughput::Bytes(u64::try_from(length).expect("fits")));
-
-        group.bench_with_input(BenchmarkId::new("fast", length), &key, |b, key| {
-            b.iter(|| hash::name(black_box(key)));
-        });
-
-        // The default that `moka` would otherwise use, for comparison.
-        group.bench_with_input(BenchmarkId::new("siphash", length), &key, |b, key| {
-            use std::hash::BuildHasher as _;
-            let state = std::collections::hash_map::RandomState::new();
-            b.iter(|| state.hash_one(black_box(key)));
-        });
-    }
-
-    group.finish();
-}
-
-/// The single-entry lookup. This is the benchmark the dense-hash-index change
-/// exists for: with the old span/binary-search layout, cost grew with the
-/// directory's *name blob* size, not just its entry count.
+/// The single-entry lookup, a binary search by name.
 fn bench_child_lookup(c: &mut Criterion) {
     let mut group = c.benchmark_group("dir_node/child");
 
@@ -204,7 +177,6 @@ fn bench_warm_store(c: &mut Criterion) {
 criterion_group!(
     benches,
     bench_normalize,
-    bench_hash,
     bench_child_lookup,
     bench_encode_entry,
     bench_scan,
