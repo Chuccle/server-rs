@@ -16,8 +16,10 @@ use axum::body::Body;
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 
-/// Bytes read from disk per chunk of a streamed body.
-const STREAM_CHUNK: usize = 64 * 1024;
+/// Bytes read per chunk of a streamed body. 64 KiB halved what a 1 MiB range
+/// could reach; past 256 KiB nothing repeatable was gained. See
+/// `BENCHMARKING.md`.
+const STREAM_CHUNK: usize = 256 * 1024;
 
 /// What a response says about the file it carries, rendered once.
 pub struct Representation {
@@ -222,13 +224,13 @@ pub fn resident_response(node: &FileNode, method: &Method, headers: &HeaderMap) 
 /// # Errors
 ///
 /// The handle names a directory, or cannot be read or positioned.
-pub async fn streamed_response(
-    file: std::fs::File,
+pub fn streamed_response(
+    mut file: std::fs::File,
     path: &std::path::Path,
     method: &Method,
     headers: &HeaderMap,
 ) -> std::io::Result<Response> {
-    use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _};
+    use std::io::Seek as _;
 
     let metadata = file.metadata()?;
     if metadata.is_dir() {
@@ -246,18 +248,127 @@ pub async fn streamed_response(
 
     let body = match range {
         Some(range) if *method != Method::HEAD => {
-            let mut file = tokio::fs::File::from_std(file);
-            file.seek(std::io::SeekFrom::Start(*range.start())).await?;
-            let length = range.end() - range.start() + 1;
-            Body::from_stream(tokio_util::io::ReaderStream::with_capacity(
-                file.take(length),
-                STREAM_CHUNK,
-            ))
+            file.seek(std::io::SeekFrom::Start(*range.start()))?;
+            stream(file, range.end() - range.start() + 1)
         }
         _ => Body::empty(),
     };
 
     Ok(respond(&representation, method, answer, |_| body))
+}
+
+/// Chunk buffers no response is using, kept so that streaming allocates none
+/// once as many exist as are in flight at the busiest.
+static IDLE_CHUNKS: std::sync::Mutex<Vec<Box<[u8]>>> = std::sync::Mutex::new(Vec::new());
+
+/// Buffers kept idle, 16 MiB of them. A burst past this frees what it added.
+const MAX_IDLE_CHUNKS: usize = 64;
+
+/// A chunk of a streamed body. Its buffer goes back to `IDLE_CHUNKS` once the
+/// connection has sent it or gone away.
+struct Chunk {
+    buffer: Box<[u8]>,
+    filled: usize,
+}
+
+impl Chunk {
+    fn take() -> Self {
+        let idle = IDLE_CHUNKS.lock().ok().and_then(|mut idle| idle.pop());
+
+        Self {
+            buffer: idle.unwrap_or_else(|| vec![0; STREAM_CHUNK].into_boxed_slice()),
+            filled: 0,
+        }
+    }
+
+    /// Where the next of the `left` bytes still to send go.
+    fn room(&mut self, left: u64) -> &mut [u8] {
+        let wanted = usize::try_from(left)
+            .unwrap_or(usize::MAX)
+            .min(STREAM_CHUNK);
+        &mut self.buffer[..wanted]
+    }
+}
+
+impl AsRef<[u8]> for Chunk {
+    fn as_ref(&self) -> &[u8] {
+        &self.buffer[..self.filled]
+    }
+}
+
+impl Drop for Chunk {
+    fn drop(&mut self) {
+        if let Ok(mut idle) = IDLE_CHUNKS.lock()
+            && idle.len() < MAX_IDLE_CHUNKS
+        {
+            idle.push(std::mem::take(&mut self.buffer));
+        }
+    }
+}
+
+/// The next `length` bytes of `file`, a chunk at a time.
+fn stream(file: std::fs::File, length: u64) -> Body {
+    Body::from_stream(futures_util::stream::try_unfold(
+        (file, length),
+        |(file, left)| async move {
+            if left == 0 {
+                return Ok(None);
+            }
+
+            let (file, chunk) = read_chunk(file, left).await?;
+            let left = left - chunk.filled as u64;
+
+            Ok::<_, std::io::Error>(Some((bytes::Bytes::from_owner(chunk), (file, left))))
+        },
+    ))
+}
+
+/// Up to `STREAM_CHUNK` of the `left` bytes still to send, and never nothing:
+/// a file cut short since its headers were built cannot supply what they
+/// promised.
+///
+/// Bytes the page cache holds are copied here, which is cheaper than handing
+/// the read to another thread. Only a read that would wait for the disk takes
+/// a trip to the blocking pool.
+async fn read_chunk(file: std::fs::File, left: u64) -> std::io::Result<(std::fs::File, Chunk)> {
+    let mut chunk = Chunk::take();
+
+    let (file, chunk) = if let Some(filled) = read_cached(&file, chunk.room(left)) {
+        chunk.filled = filled;
+        (file, chunk)
+    } else {
+        tokio::task::spawn_blocking(move || {
+            chunk.filled = std::io::Read::read(&mut &file, chunk.room(left))?;
+            Ok::<_, std::io::Error>((file, chunk))
+        })
+        .await??
+    };
+
+    if chunk.filled == 0 {
+        return Err(std::io::ErrorKind::UnexpectedEof.into());
+    }
+
+    Ok((file, chunk))
+}
+
+/// Reads at the file's own position what can be had without waiting. `None`
+/// when that is nothing, or the filesystem cannot say; the read that waits
+/// then settles which, and reports any error.
+#[cfg(target_os = "linux")]
+fn read_cached(file: &std::fs::File, room: &mut [u8]) -> Option<usize> {
+    rustix::io::preadv2(
+        file,
+        &mut [std::io::IoSliceMut::new(room)],
+        u64::MAX,
+        rustix::io::ReadWriteFlags::NOWAIT,
+    )
+    .ok()
+}
+
+/// Only Linux can be asked for a read that does not wait.
+#[cfg(not(target_os = "linux"))]
+const fn read_cached(_file: &std::fs::File, _room: &mut [u8]) -> Option<usize> {
+    None
 }
 
 /// The response for `answer`, taking the bytes of a range from `body` when
