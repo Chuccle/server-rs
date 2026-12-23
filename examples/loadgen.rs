@@ -42,6 +42,8 @@ struct Options {
     /// Ask for consecutive ranges of this many bytes, as a client reading a
     /// large file does, rather than for the whole target each time.
     range: Option<u64>,
+    /// Pick each range at random within the first so many bytes instead.
+    random: Option<u64>,
     connections: usize,
     duration: std::time::Duration,
     warmup: std::time::Duration,
@@ -53,6 +55,7 @@ impl Default for Options {
             address: "127.0.0.1:8080".to_owned(),
             target: "/get_dir_info?path=".to_owned(),
             range: None,
+            random: None,
             connections: 64,
             duration: std::time::Duration::from_secs(10),
             warmup: std::time::Duration::from_secs(2),
@@ -68,14 +71,8 @@ fn parse_options() -> Result<Options, String> {
         match flag.as_str() {
             "--address" => options.address = value_for(&flag, &mut args)?,
             "--target" => options.target = value_for(&flag, &mut args)?,
-            "--range" => {
-                let bytes = value_for(&flag, &mut args)?
-                    .parse()
-                    .ok()
-                    .filter(|bytes| *bytes > 0)
-                    .ok_or("bad --range")?;
-                options.range = Some(bytes);
-            }
+            "--range" => options.range = Some(bytes_for(&flag, &mut args)?),
+            "--random" => options.random = Some(bytes_for(&flag, &mut args)?),
             "--connections" => {
                 options.connections = value_for(&flag, &mut args)?
                     .parse()
@@ -109,9 +106,17 @@ fn value_for(flag: &str, args: &mut impl Iterator<Item = String>) -> Result<Stri
     args.next().ok_or_else(|| format!("{flag} needs a value"))
 }
 
+fn bytes_for(flag: &str, args: &mut impl Iterator<Item = String>) -> Result<u64, String> {
+    value_for(flag, args)?
+        .parse()
+        .ok()
+        .filter(|bytes| *bytes > 0)
+        .ok_or_else(|| format!("bad {flag}"))
+}
+
 fn usage() -> String {
     "usage: loadgen [--address HOST:PORT] [--target PATH] [--range BYTES] \
-     [--connections N] [--duration SECS] [--warmup SECS]"
+     [--random SPAN] [--connections N] [--duration SECS] [--warmup SECS]"
         .to_owned()
 }
 
@@ -278,10 +283,20 @@ fn request_for(host: &str, target: &str, range: Option<(u64, u64)>) -> Vec<u8> {
         .into_bytes()
 }
 
+/// Xorshift: the same offsets every run, so two servers are asked the same.
+const fn next_random(state: &mut u64) -> u64 {
+    *state ^= *state << 13;
+    *state ^= *state >> 7;
+    *state ^= *state << 17;
+    *state
+}
+
 async fn drive(
     address: String,
     target: String,
     range: Option<u64>,
+    random: Option<u64>,
+    seed: u64,
     record_from: std::time::Instant,
     stop_at: std::time::Instant,
 ) -> Samples {
@@ -298,9 +313,14 @@ async fn drive(
 
     let mut request = request_for(&address, &target, range.map(|bytes| (0, bytes)));
     let mut offset = 0;
+    let mut state = seed;
 
     while std::time::Instant::now() < stop_at {
         if let Some(bytes) = range {
+            if let Some(span) = random {
+                offset = next_random(&mut state) % (span / bytes).max(1) * bytes;
+            }
+
             request = request_for(&address, &target, Some((offset, bytes)));
             offset += bytes;
         }
@@ -354,11 +374,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let stop_at = record_from + options.duration;
 
     let workers: Vec<_> = (0..options.connections)
-        .map(|_| {
+        .map(|connection| {
             tokio::spawn(drive(
                 options.address.clone(),
                 options.target.clone(),
                 options.range,
+                options.random,
+                connection as u64 + 1,
                 record_from,
                 stop_at,
             ))

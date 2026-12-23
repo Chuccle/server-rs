@@ -245,6 +245,28 @@ answer needs no other thread: `RWF_NOWAIT` returns instead of waiting, and
 only a read that would wait takes the trip. Recycling the chunk buffers took
 resident memory after 16 connections from 135 MB to 30 MB.
 
+The same three over other shapes of load, as the lowest and highest of three
+interleaved 2 s runs in MiB/s. `--random SPAN` picks ranges at random; cold
+is an 8 GB file with the page cache dropped first; one core where it says so:
+
+| | tokio, musl | one blocking read | `RWF_NOWAIT` |
+| --- | --- | --- | --- |
+| cold, consecutive 128 KiB, 1 connection | 254-272 | 347-444 | 335-417 |
+| cold, consecutive 2 MiB, 1 connection | 668-709 | 737-941 | 1052-1184 |
+| cold, random 4 KiB, 1 connection | 14-15 | 16-19 | 19-23 |
+| cold, random 4 KiB, 16 connections | 39-42 | 81-84 | 79-84 |
+| cold, random 128 KiB, 4 connections | 441-486 | 746-884 | 948-1212 |
+| cold, random 1 MiB, 16 connections | 996-1246 | 2636-2665 | 2561-3080 |
+| warm, random 4 KiB, 1 connection | 16-23 | 17-29 | 21-37 |
+| warm, random 4 KiB, 16 connections | 42-44 | 88-105 | 120-164 |
+| warm, random 64 KiB, 64 connections | 530-574 | 1245-1357 | 1910-2048 |
+| warm, consecutive 1 MiB, 64 connections | 2173-2326 | 3353-3921 | 4729-5558 |
+| warm, consecutive 128 KiB, 4 connections, 1 core | 594-756 | 1093-1608 | 1742-1983 |
+| warm, random 4 KiB, 16 connections, 1 core | 51-66 | 89-106 | 101-122 |
+
+Reads that miss the page cache gain least from `RWF_NOWAIT`, since each still
+takes the trip, and lose nothing measurable by trying first.
+
 This is the server's ceiling, not a client's: over a link slower than it, a
 faster server shows up as idle CPU.
 
