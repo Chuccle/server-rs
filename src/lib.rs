@@ -1223,12 +1223,10 @@ mod tests {
             let fb_file = flatbuffers::root::<DirectoryEntryMetadata>(&bytes).unwrap();
 
             // Verify file timestamps from get_dir_entry_info
-            let file_created_expected = crate::utils::windows::time::IntoFileTime::into_file_time(
-                file_meta.created().unwrap(),
-            );
-            let file_modified_expected = crate::utils::windows::time::IntoFileTime::into_file_time(
-                file_meta.modified().unwrap(),
-            );
+            let file_created_expected =
+                crate::utils::windows::time::file_time(file_meta.created().unwrap());
+            let file_modified_expected =
+                crate::utils::windows::time::file_time(file_meta.modified().unwrap());
 
             assert_eq!(fb_file.created(), file_created_expected);
             assert_eq!(fb_file.modified(), file_modified_expected);
@@ -1252,13 +1250,10 @@ mod tests {
             );
 
             // Verify subdirectory timestamps
-            let subdir_created_expected = crate::utils::windows::time::IntoFileTime::into_file_time(
-                subdir_meta.created().unwrap(),
-            );
+            let subdir_created_expected =
+                crate::utils::windows::time::file_time(subdir_meta.created().unwrap());
             let subdir_modified_expected =
-                crate::utils::windows::time::IntoFileTime::into_file_time(
-                    subdir_meta.modified().unwrap(),
-                );
+                crate::utils::windows::time::file_time(subdir_meta.modified().unwrap());
 
             let dir_index = fb_dir
                 .subdirectories()
@@ -1424,13 +1419,10 @@ mod tests {
             // obtain file metadata like creation time
             let metadata = fs::metadata(&directory_path).unwrap();
 
-            let created_secs = crate::utils::windows::time::IntoFileTime::into_file_time(
-                metadata.created().unwrap(),
-            );
+            let created_secs = crate::utils::windows::time::file_time(metadata.created().unwrap());
 
-            let modified_secs = crate::utils::windows::time::IntoFileTime::into_file_time(
-                metadata.modified().unwrap(),
-            );
+            let modified_secs =
+                crate::utils::windows::time::file_time(metadata.modified().unwrap());
 
             let mut app = Router::new()
                 .route(
