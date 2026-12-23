@@ -5,6 +5,12 @@
 //! either.
 
 #[tokio::main]
-async fn main() -> std::io::Result<()> {
-    server_rs::run().await
+async fn main() -> std::process::ExitCode {
+    match server_rs::run().await {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("server-rs: {e}");
+            std::process::ExitCode::FAILURE
+        }
+    }
 }

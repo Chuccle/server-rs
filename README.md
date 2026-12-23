@@ -20,7 +20,7 @@ cargo clippy --locked --all-targets -- -D warnings
 ## Running
 
 ```bash
-cargo run --release -- <directory to serve>    # listens on $PORT (default 8080)
+cargo run --release -- <directory to serve>    # listens on $PORT (default 8080; anything but a port number is an error)
 ```
 
 Every open, stat and directory scan goes through a handle on the served directory, so nothing outside it can be reached, even through a cached resolution that outlived an ancestor since replaced by a symlink. A streamed file's headers and bytes come from the same open file. A symlink still works, absolute or not, when its target is inside the served directory. On Windows the handle stops the served directory being renamed or deleted while the server runs, and a scan in progress can stop a directory below it being renamed.

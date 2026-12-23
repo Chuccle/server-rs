@@ -61,7 +61,7 @@ impl From<std::sync::Arc<Self>> for AppError {
 
 impl axum::response::IntoResponse for AppError {
     fn into_response(self) -> axum::response::Response {
-        crate::log_error!("API error: {self}");
+        log::error!("API error: {self}");
 
         let status = match self {
             Self::PermissionDenied | Self::PathTraversal => axum::http::StatusCode::FORBIDDEN,
