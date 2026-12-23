@@ -43,13 +43,13 @@
 //! not the one the client asked by.
 
 use crate::error::AppError;
-// See `crate::utils::hash` for why these caches do not use the default hasher.
 use crate::utils::feed::{Feed, Kind};
-use crate::utils::hash::RandomState;
 use crate::utils::{flat, meta::RawMeta, path};
 use bytes::Bytes;
+use foldhash::fast::RandomState;
 use futures_util::future::join_all;
 use std::collections::HashSet;
+use std::hash::Hash;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -115,45 +115,13 @@ impl Default for Config {
     }
 }
 
-/// `u32` offsets are widened here rather than with `as`, which keeps the
-/// truncation lints happy. On a 64-bit target it compiles to nothing.
-#[inline]
-fn widen(value: u32) -> usize {
-    usize::try_from(value).unwrap_or(usize::MAX)
-}
-
-/// A scanned directory, laid out for the only two questions asked of it: "give
-/// me the whole listing" and "give me one child's metadata".
-///
-/// # Layout
-///
-/// Nothing here is a per-entry allocation. Names are one contiguous string
-/// addressed by a compressed-row offset array, and the lookup index is a dense
-/// sorted `u64` array so that a binary search walks a handful of sequential
-/// cache lines instead of chasing a string pointer at every probe.
-///
-/// `metas` stays row-major rather than being split field-by-field, because both
-/// of its access patterns want whole rows: a child lookup reads exactly one
-/// [`RawMeta`] (a single cache line), and the listing that reads every field of
-/// every row is encoded once here and never walked again. Splitting it would
-/// turn one cache line into four.
+/// A scanned directory: its listing as it is sent, and its children by name
+/// for looking one up.
 pub struct DirNode {
     listing: Bytes,
     own: RawMeta,
-
-    /// Child names concatenated in name order.
-    names: Box<str>,
-    /// `names[offsets[i]..offsets[i + 1]]` is child `i`. Length is `n + 1`.
-    offsets: Box<[u32]>,
-    /// Child metadata, in the same order as `offsets`.
-    metas: Box<[RawMeta]>,
-
-    /// Child name hashes in ascending order - the array the search actually
-    /// probes.
-    hashes: Box<[u64]>,
-    /// `slots[i]` is the child index whose name hashes to `hashes[i]`.
-    slots: Box<[u32]>,
-
+    /// In name order.
+    children: Box<[(Box<str>, RawMeta)]>,
     weight: u32,
 }
 
@@ -267,49 +235,16 @@ impl DirNode {
 
         let listing = flat::listing(&children);
 
-        let mut names = String::with_capacity(children.iter().map(|(name, _)| name.len()).sum());
-        let mut offsets = Vec::with_capacity(children.len() + 1);
-        let mut metas = Vec::with_capacity(children.len());
-        let mut index = Vec::with_capacity(children.len());
-
-        offsets.push(0);
-
-        for (position, (name, meta)) in children.iter().enumerate() {
-            names.push_str(name);
-            offsets.push(u32::try_from(names.len()).unwrap_or(u32::MAX));
-            metas.push(*meta);
-            index.push((
-                crate::utils::hash::name(name),
-                u32::try_from(position).unwrap_or(u32::MAX),
-            ));
-        }
-
-        // Sorting by hash lets the lookup binary-search a dense scalar array.
-        // Names stay in name order so the listing above is stable.
-        index.sort_unstable_by_key(|&(hash, _)| hash);
-
-        let mut hashes = Vec::with_capacity(index.len());
-        let mut slots = Vec::with_capacity(index.len());
-        for (hash, position) in index {
-            hashes.push(hash);
-            slots.push(position);
-        }
-
         let footprint = listing.len()
-            + names.len()
-            + offsets.len() * size_of::<u32>()
-            + metas.len() * size_of::<RawMeta>()
-            + hashes.len() * size_of::<u64>()
-            + slots.len() * size_of::<u32>();
+            + children
+                .iter()
+                .map(|child| size_of_val(child) + child.0.len())
+                .sum::<usize>();
 
         Ok(Self {
             listing,
             own: RawMeta::from_cap(&own_metadata),
-            names: names.into_boxed_str(),
-            offsets: offsets.into_boxed_slice(),
-            metas: metas.into_boxed_slice(),
-            hashes: hashes.into_boxed_slice(),
-            slots: slots.into_boxed_slice(),
+            children: children.into_boxed_slice(),
             weight: u32::try_from(footprint).unwrap_or(u32::MAX),
         })
     }
@@ -328,16 +263,13 @@ impl DirNode {
 
     /// How many entries the listing holds.
     #[inline]
-    pub fn entries(&self) -> usize {
-        self.metas.len()
+    pub const fn entries(&self) -> usize {
+        self.children.len()
     }
 
     /// Every child in name order, the order the listing holds them in.
     pub fn children(&self) -> impl Iterator<Item = (&str, RawMeta)> {
-        self.metas
-            .iter()
-            .enumerate()
-            .filter_map(|(child, meta)| Some((self.name_of(child)?, *meta)))
+        self.children.iter().map(|(name, meta)| (&**name, *meta))
     }
 
     /// The subdirectories in the order of the listing's `subdirectories`, so
@@ -354,29 +286,12 @@ impl DirNode {
     /// the on-disk spelling, so an exact comparison is correct even on
     /// case-insensitive filesystems.
     pub fn child(&self, name: &str) -> Option<RawMeta> {
-        let wanted = crate::utils::hash::name(name);
-        let mut probe = self.hashes.partition_point(|hash| *hash < wanted);
+        let position = self
+            .children
+            .binary_search_by(|(child, _)| (**child).cmp(name))
+            .ok()?;
 
-        // Equal hashes sit next to each other, so a collision costs a short
-        // forward scan. The name comparison is what settles it.
-        while self.hashes.get(probe) == Some(&wanted) {
-            let child = widen(*self.slots.get(probe)?);
-
-            if self.name_of(child) == Some(name) {
-                return self.metas.get(child).copied();
-            }
-
-            probe += 1;
-        }
-
-        None
-    }
-
-    fn name_of(&self, child: usize) -> Option<&str> {
-        let start = widen(*self.offsets.get(child)?);
-        let end = widen(*self.offsets.get(child + 1)?);
-
-        self.names.get(start..end)
+        self.children.get(position).map(|(_, meta)| *meta)
     }
 }
 
@@ -585,6 +500,57 @@ impl Store {
         false
     }
 
+    /// `key`'s entry in `cache`, from `loader` when it is not there. Requests
+    /// that miss together share one load. A failure is not cached, and nor is
+    /// an entry the feed cannot vouch for, which this request alone is
+    /// answered with. A failure shared from a load that began in an earlier
+    /// generation than this request may be of what has since changed, so the
+    /// request loads again.
+    ///
+    /// The generation is read before the load starts, which is what
+    /// [`Store::vouch`] rests on.
+    async fn load<K, Q, V>(
+        &self,
+        cache: &moka::future::Cache<K, Arc<Stamped<V>>, RandomState>,
+        key: &Q,
+        loader: impl Future<Output = Result<V, AppError>> + Send,
+    ) -> Result<(Arc<Stamped<V>>, Origin, Freshness), AppError>
+    where
+        K: std::borrow::Borrow<Q> + Hash + Eq + Send + Sync + 'static,
+        Q: ToOwned<Owned = K> + Hash + Eq + Sync + ?Sized,
+        V: Send + Sync + 'static,
+    {
+        let (entry, origin) = if let Some(entry) = cache.get(key).await {
+            (entry, Origin::Cache)
+        } else {
+            let generation = self.feed.current();
+            let mut loader = std::pin::pin!(loader);
+
+            loop {
+                let stamped = async {
+                    let outcome = loader.as_mut().await;
+                    outcome
+                        .map(|value| Stamped::new(value, generation))
+                        .map_err(|error| (error, generation))
+                };
+
+                match cache.try_get_with(key.to_owned(), stamped).await {
+                    Ok(entry) => break (entry, Origin::Filesystem),
+                    Err(failure) if failure.1 >= generation => return Err(failure.0),
+                    Err(_) => {}
+                }
+            }
+        };
+
+        let vouched = self.vouch(&entry);
+
+        if !vouched {
+            cache.invalidate(key).await;
+        }
+
+        Ok((entry, origin, Freshness::of(vouched)))
+    }
+
     /// The paths a client knows these by, spelled as a request would spell them.
     ///
     /// `None` if any cannot be (outside the root, or not UTF-8), in which case
@@ -791,37 +757,17 @@ impl Store {
         let (canonical, resolved, named) = self.resolve(&key).await?;
         let mut opened = None;
 
-        let (entry, origin) = if let Some(entry) = self.contents.get(&*canonical).await {
-            (entry, resolved)
-        } else {
-            let cache_key = canonical.to_path_buf();
-            let load_path = cache_key.clone();
+        let content = async {
+            let path = canonical.to_path_buf();
             let root = Arc::clone(&self.root);
             let limit = self.config.max_resident_file_bytes;
-            let generation = self.feed.current();
-            let opened = &mut opened;
+            let (content, file) =
+                tokio::task::spawn_blocking(move || load_content(&root, &path, limit)).await??;
+            opened = file;
 
-            let entry = self
-                .contents
-                .try_get_with(cache_key, async move {
-                    let (content, file) =
-                        tokio::task::spawn_blocking(move || load_content(&root, &load_path, limit))
-                            .await
-                            .map_err(AppError::from)??;
-                    *opened = file;
-
-                    Ok::<_, AppError>(Stamped::new(content, generation))
-                })
-                .await?;
-
-            (entry, Origin::Filesystem)
+            Ok(content)
         };
-
-        let vouched = self.vouch(&entry);
-
-        if !vouched {
-            self.contents.invalidate(&*canonical).await;
-        }
+        let (entry, loaded, current) = self.load(&self.contents, &*canonical, content).await?;
 
         let served = match (&entry.value, opened) {
             (Content::Resident(node), _) => Served::Resident(Arc::clone(node)),
@@ -829,7 +775,7 @@ impl Store {
             (Content::Streamed, None) => Served::Streamed(self.open_file(&canonical).await?),
         };
 
-        Ok((canonical, served, origin, named.and(Freshness::of(vouched))))
+        Ok((canonical, served, resolved.and(loaded), named.and(current)))
     }
 
     /// Request key to canonical path, coalescing concurrent cold lookups so a
@@ -838,80 +784,47 @@ impl Store {
     /// Only successes are cached. Cached names are hints: every later
     /// filesystem access still goes through the opened export root.
     async fn resolve(&self, key: &str) -> Result<(Arc<Path>, Origin, Freshness), AppError> {
-        let (entry, origin) = if let Some(entry) = self.resolved.get(key).await {
-            (entry, Origin::Cache)
-        } else {
+        let resolution = async {
             let base = self.base.clone();
-            let owned = key.to_owned();
-            let resolve_key = owned.clone();
-            let generation = self.feed.current();
+            let key = key.to_owned();
 
-            let entry = self
-                .resolved
-                .try_get_with(owned, async move {
-                    let resolution = tokio::task::spawn_blocking(move || {
-                        let canonical = path::resolve_blocking(&base, &resolve_key)?;
-                        let aliased = !path::spells(&base, &canonical, &resolve_key);
+            tokio::task::spawn_blocking(move || {
+                let canonical = path::resolve_blocking(&base, &key)?;
+                let aliased = !path::spells(&base, &canonical, &key);
 
-                        Ok::<_, AppError>(Resolution {
-                            canonical: Arc::from(canonical),
-                            aliased,
-                        })
-                    })
-                    .await??;
-
-                    Ok::<_, AppError>(Stamped::new(resolution, generation))
+                Ok(Resolution {
+                    canonical: Arc::from(canonical),
+                    aliased,
                 })
-                .await?;
-
-            (entry, Origin::Filesystem)
+            })
+            .await?
         };
+        let (entry, origin, current) = self.load(&self.resolved, key, resolution).await?;
+        let named = Freshness::of(!entry.value.aliased);
 
-        let vouched = self.vouch(&entry);
-
-        if !vouched {
-            self.resolved.invalidate(key).await;
-        }
-
-        let freshness = Freshness::of(vouched && !entry.value.aliased);
-
-        Ok((Arc::clone(&entry.value.canonical), origin, freshness))
+        Ok((
+            Arc::clone(&entry.value.canonical),
+            origin,
+            current.and(named),
+        ))
     }
 
     async fn dir_node(
         &self,
         canonical: &Path,
     ) -> Result<(Arc<DirNode>, Origin, Freshness), AppError> {
-        let (entry, origin) = if let Some(entry) = self.dirs.get(canonical).await {
-            (entry, Origin::Cache)
-        } else {
-            let cache_key = canonical.to_path_buf();
-            let scan_path = cache_key.clone();
+        let node = async {
+            let path = canonical.to_path_buf();
             let root = Arc::clone(&self.root);
-            let generation = self.feed.current();
 
-            let entry = self
-                .dirs
-                .try_get_with(cache_key, async move {
-                    let node = tokio::task::spawn_blocking(move || {
-                        DirNode::scan(&root.open_dir(&scan_path)?)
-                    })
-                    .await??;
-
-                    Ok::<_, AppError>(Stamped::new(Arc::new(node), generation))
-                })
-                .await?;
-
-            (entry, Origin::Filesystem)
+            tokio::task::spawn_blocking(move || {
+                Ok(Arc::new(DirNode::scan(&root.open_dir(&path)?)?))
+            })
+            .await?
         };
+        let (entry, origin, current) = self.load(&self.dirs, canonical, node).await?;
 
-        let vouched = self.vouch(&entry);
-
-        if !vouched {
-            self.dirs.invalidate(canonical).await;
-        }
-
-        Ok((Arc::clone(&entry.value), origin, Freshness::of(vouched)))
+        Ok((Arc::clone(&entry.value), origin, current))
     }
 
     /// The watch is in place, so the feed can start vouching. Whatever was
@@ -968,6 +881,12 @@ impl Store {
             }
         }
 
+        // By ancestor rather than by root, so that a batch of many roots (a
+        // checkout, an unpacked archive) costs each entry its own depth and
+        // not the size of the batch.
+        let roots: HashSet<&Path> = roots.iter().map(PathBuf::as_path).collect();
+        let moved = |path: &Path| path.ancestors().any(|ancestor| roots.contains(ancestor));
+
         // `invalidate_entries_if` would do this same prefix sweep, but
         // opting into it (`support_invalidation_closures`) taxes every single
         // `get()` on every cache tier - measured at 5-13% on the warm path,
@@ -975,29 +894,30 @@ impl Store {
         // off-hot-path event of a directory actually moving. `iter()` needs
         // no such opt-in: same sweep, paid only when a structural event
         // actually happens.
-        for (key, _) in &self.dirs {
-            if roots.iter().any(|root| key.starts_with(root.as_path())) {
-                self.dirs.invalidate(&*key).await;
-            }
-        }
-
-        for (key, _) in &self.contents {
-            if roots.iter().any(|root| key.starts_with(root.as_path())) {
-                self.contents.invalidate(&*key).await;
-            }
-        }
+        drop_if(&self.dirs, |key, _| moved(key)).await;
+        drop_if(&self.contents, |key, _| moved(key)).await;
 
         // A resolution through a symlink ends under the symlink's target, so
         // an event naming the symlink matches none of them, and which symlinks
         // it went through is not kept.
-        for (key, value) in &self.resolved {
-            if value.value.aliased
-                || roots
-                    .iter()
-                    .any(|root| value.value.canonical.starts_with(root))
-            {
-                self.resolved.invalidate(&*key).await;
-            }
+        drop_if(&self.resolved, |_, resolution| {
+            resolution.aliased || moved(&resolution.canonical)
+        })
+        .await;
+    }
+}
+
+/// Drops every entry of `cache` that `gone` picks.
+async fn drop_if<K, V>(
+    cache: &moka::future::Cache<K, Arc<Stamped<V>>, RandomState>,
+    gone: impl Fn(&K, &V) -> bool,
+) where
+    K: Hash + Eq + Send + Sync + 'static,
+    V: Send + Sync + 'static,
+{
+    for (key, entry) in cache {
+        if gone(&key, &entry.value) {
+            cache.invalidate(&*key).await;
         }
     }
 }
@@ -1123,10 +1043,10 @@ pub async fn handle_fs_events(events: &[notify_debouncer_full::DebouncedEvent], 
     let mut structural: HashSet<PathBuf> = HashSet::new();
 
     for event in events {
-        crate::log_trace!("Processing file watch event: {:?}", event);
+        log::trace!("Processing file watch event: {event:?}");
 
         if event.need_rescan() {
-            crate::log_warn!("File watch rescan flag received, dropping all cached state");
+            log::warn!("File watch rescan flag received, dropping all cached state");
             let generation = store.feed.begin();
             store.invalidate_all();
             store.feed.publish_reset(generation);
@@ -1149,7 +1069,7 @@ pub async fn handle_fs_events(events: &[notify_debouncer_full::DebouncedEvent], 
             }
 
             _ => {
-                crate::log_trace!("Unhandled event type: {:?}", event.kind);
+                log::trace!("Unhandled event type: {:?}", event.kind);
             }
         }
     }
@@ -1252,6 +1172,48 @@ mod tests {
             assert!(matches!(served, Served::Streamed(_)));
             assert_eq!(from, origin);
             assert_eq!(walks(), request);
+        }
+    }
+
+    // The sweep matches an entry by its ancestors, so it has to find a root at
+    // any height above it, and must not take a sibling whose name only begins
+    // with a root's.
+    #[tokio::test]
+    async fn a_structural_change_drops_what_is_beneath_it_and_nothing_beside_it() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        for name in ["moved/deep/er", "moved_not", "other"] {
+            std::fs::create_dir_all(temp.path().join(name)).expect("dir");
+            std::fs::write(temp.path().join(name).join("file"), b"x").expect("write");
+        }
+        let store = Store::new(temp.path(), Config::default()).expect("store");
+
+        for name in ["moved/deep/er", "moved_not", "other"] {
+            store.directory_listing(name).await.expect("listing");
+            store
+                .file_content(&format!("{name}/file"))
+                .await
+                .expect("file");
+        }
+
+        let mut roots: Vec<PathBuf> = (0..100)
+            .map(|index| store.base().join(format!("absent_{index}")))
+            .collect();
+        roots.push(store.base().join("moved"));
+        store.invalidate_subtree(&roots).await;
+
+        for (name, kept) in [
+            ("moved/deep/er", false),
+            ("moved_not", true),
+            ("other", true),
+        ] {
+            let directory = store.base().join(name);
+            assert_eq!(store.has_directory(&directory), kept, "{name}");
+            assert_eq!(
+                store.has_content(&directory.join("file")),
+                kept,
+                "{name}/file"
+            );
+            assert_eq!(store.resolved.contains_key(name), kept, "{name} resolved");
         }
     }
 

@@ -29,7 +29,7 @@ must_use_candidate = "allow"
 
 [features]
 default = [ "stats" ]
-logging = ["dep:log", "dep:env_logger", "dep:dotenvy"]
+logging = ["dep:env_logger", "dep:dotenvy"]
 stats = ["logging"]
 
 [dependencies]
@@ -43,7 +43,9 @@ bytes = "1.11.1"
 httpdate = "1.0.3"
 http-range-header = "1.1.0"
 mime_guess = "2.0.5"
-log = { version = "0.4.29", optional = true }
+log = "0.4.29"
+# Hashes the cache keys; see `Store`.
+foldhash = "0.2.0"
 thiserror = "2.0.18"
 # Every one of these is used directly by the library or the binary; relying on
 # a transitive dependency to switch them on is how a build breaks when an
