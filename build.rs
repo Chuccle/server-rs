@@ -20,6 +20,5 @@ fn main() {
 
     assert!(status.success(), "flatc compilation failed");
 
-    // Make cargo watch for changes in schema files
-    println!("cargo:rerun-if-changed=src/schemas/metadata_flatbuffer.fbs");
+    println!("cargo:rerun-if-changed={}", schema_path.display());
 }
