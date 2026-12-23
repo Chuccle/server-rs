@@ -1,5 +1,7 @@
 //! The flat metadata record every cache layer stores.
 
+use crate::utils::windows::time::file_time;
+
 /// One filesystem entry, reduced to the five scalars the wire schema carries.
 ///
 /// `Copy` and free of pointers on purpose: directory children are held in a
@@ -7,7 +9,7 @@
 /// rows instead of a pointer chase through per-entry allocations.
 ///
 /// Timestamps are Windows `FILETIME` ticks (100 ns since 1601) because that is
-/// what the schema declares; see [`crate::utils::windows::time`].
+/// what the schema declares; see [`file_time`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct RawMeta {
     pub size: u64,
@@ -18,24 +20,43 @@ pub struct RawMeta {
 }
 
 impl RawMeta {
+    /// A filesystem that does not record when an entry was created or read
+    /// answers with when it was modified, so that an entry nobody touched
+    /// reads the same every time it is asked for.
     #[inline]
     pub(crate) fn from_cap(metadata: &cap_std::fs::Metadata) -> Self {
+        let modified = metadata
+            .modified()
+            .map_or(std::time::UNIX_EPOCH, cap_std::time::SystemTime::into_std);
+        let or_modified = |time: std::io::Result<cap_std::time::SystemTime>| {
+            file_time(time.map_or(modified, cap_std::time::SystemTime::into_std))
+        };
+
         Self {
             size: metadata.len(),
-            created: file_time(metadata.created().map(cap_std::time::SystemTime::into_std)),
-            modified: file_time(metadata.modified().map(cap_std::time::SystemTime::into_std)),
-            accessed: file_time(metadata.accessed().map(cap_std::time::SystemTime::into_std)),
+            created: or_modified(metadata.created()),
+            modified: file_time(modified),
+            accessed: or_modified(metadata.accessed()),
             is_dir: metadata.is_dir(),
         }
     }
 }
 
-/// Platforms that cannot report a timestamp (`created` on most Linux
-/// filesystems) fall back to "now", matching the previous behaviour.
-#[inline]
-fn file_time(time: std::io::Result<std::time::SystemTime>) -> u64 {
-    use crate::utils::windows::time::IntoFileTime as _;
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
 
-    time.unwrap_or_else(|_| std::time::SystemTime::now())
-        .into_file_time()
+    // procfs records no creation times, so it stands in for a filesystem that
+    // does not: "now" there would give an unchanged entry a new creation time
+    // with every scan.
+    #[test]
+    fn an_unrecorded_creation_time_is_the_modification_time() {
+        let proc =
+            cap_std::fs::Dir::open_ambient_dir("/proc", cap_std::ambient_authority()).unwrap();
+        let metadata = proc.metadata("version").unwrap();
+        assert!(metadata.created().is_err(), "procfs records one after all");
+
+        let meta = RawMeta::from_cap(&metadata);
+        assert_eq!(meta.created, meta.modified);
+    }
 }

@@ -1,21 +1,16 @@
 pub mod time {
+    /// 1601 to 1970 in 100-ns intervals.
+    pub const WINDOWS_EPOCH_OFFSET: u64 = 11_644_473_600 * 10_000_000;
 
-    pub const WINDOWS_EPOCH_OFFSET: u64 = 11_644_473_600 * 10_000_000; // 1601 to 1970 in 100-ns intervals
+    /// `time` as a Windows `FILETIME`. Anything before 1970 is taken as 1970.
+    pub fn file_time(time: std::time::SystemTime) -> u64 {
+        let duration = time
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
 
-    pub trait IntoFileTime {
-        fn into_file_time(self) -> u64;
-    }
-
-    impl IntoFileTime for std::time::SystemTime {
-        fn into_file_time(self) -> u64 {
-            let duration = self
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_else(|_| std::time::Duration::new(0, 0));
-
-            (duration.as_secs() * 10_000_000)
-                + (u64::from(duration.subsec_nanos()) / 100)
-                + WINDOWS_EPOCH_OFFSET
-        }
+        (duration.as_secs() * 10_000_000)
+            + (u64::from(duration.subsec_nanos()) / 100)
+            + WINDOWS_EPOCH_OFFSET
     }
 }
 
@@ -135,7 +130,7 @@ pub(crate) mod directory {
         ))
     }
 
-    /// The same value [`super::time::IntoFileTime`] gives for this time read
+    /// The same value [`super::time::file_time`] gives for this time read
     /// through std, which clamps anything before 1970 to 1970.
     fn ticks(time: i64) -> u64 {
         u64::try_from(time)
