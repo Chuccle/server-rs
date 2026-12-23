@@ -35,27 +35,22 @@ use error::AppError;
 /// valid UTF-8 once decoded - the same case `axum::extract::Query` rejects a
 /// missing required field for, just without a `serde` dependency to get there.
 pub fn extract_path(uri: &axum::http::Uri) -> Result<std::borrow::Cow<'_, str>, AppError> {
-    let query = uri.query().unwrap_or("");
+    percent_encoding::percent_decode_str(query_value(uri, "path").ok_or(AppError::BadRequest)?)
+        .decode_utf8()
+        .map_err(|_| AppError::BadRequest)
+}
 
-    for pair in query.split('&') {
-        if let Some(value) = pair.strip_prefix("path=") {
-            return percent_encoding::percent_decode_str(value)
-                .decode_utf8()
-                .map_err(|_| AppError::BadRequest);
-        }
-    }
-
-    Err(AppError::BadRequest)
+/// The first query parameter called `name`, still percent-encoded.
+fn query_value<'uri>(uri: &'uri axum::http::Uri, name: &str) -> Option<&'uri str> {
+    uri.query()?
+        .split('&')
+        .find_map(|pair| pair.strip_prefix(name)?.strip_prefix('='))
 }
 
 /// Reads one unsigned integer query parameter, or `None` if `name` is absent
 /// or its value is not a decimal `u64`.
 fn query_u64(uri: &axum::http::Uri, name: &str) -> Option<u64> {
-    uri.query()?
-        .split('&')
-        .find_map(|pair| pair.strip_prefix(name)?.strip_prefix('='))?
-        .parse()
-        .ok()
+    query_value(uri, name)?.parse().ok()
 }
 
 /// A metadata answer, marked `no-store` when the change feed cannot vouch for
@@ -106,7 +101,7 @@ pub async fn get_dir_entry_info_handler(
     uri: axum::http::Uri,
 ) -> Result<axum::response::Response, AppError> {
     let path = extract_path(&uri)?;
-    log_debug!("[FILE INFO] Handling request for: {path}");
+    log::debug!("[FILE INFO] Handling request for: {path}");
 
     let (encoded, origin, freshness) = data.store.entry_metadata(&path).await?;
     data.cache_stats.record(origin);
@@ -141,7 +136,7 @@ pub async fn get_dir_info_handler(
     uri: axum::http::Uri,
 ) -> Result<axum::response::Response, AppError> {
     let path = extract_path(&uri)?;
-    log_debug!("[DIR INFO] Handling request for: {path}");
+    log::debug!("[DIR INFO] Handling request for: {path}");
 
     let budget = subtree_budget(&uri);
 
@@ -193,11 +188,8 @@ pub async fn get_file_handler(
     axum::extract::State(data): axum::extract::State<std::sync::Arc<AppState>>,
     request: axum::http::Request<axum::body::Body>,
 ) -> Result<axum::response::Response, AppError> {
-    // Already own the whole request for `ServeFile` below, so there is no
-    // separate `Uri` extractor to clone here - just read the one already in
-    // hand.
     let path = extract_path(request.uri())?.into_owned();
-    log_debug!("[FILE READ] Handling request for: {path}");
+    log::debug!("[FILE READ] Handling request for: {path}");
 
     let (canonical, content, origin, freshness) = data.store.file_content(&path).await?;
     data.cache_stats.record(origin);
@@ -232,8 +224,8 @@ pub fn build_router(state: std::sync::Arc<AppState>) -> axum::Router {
         )
         .route("/get_dir_info", axum::routing::get(get_dir_info_handler))
         .route("/get_changes", axum::routing::get(get_changes_handler))
+        // Answers HEAD too, as axum's GET routes do.
         .route("/get_file", axum::routing::get(get_file_handler))
-        .route("/get_file", axum::routing::head(get_file_handler))
         .route(
             "/healthcheck",
             axum::routing::get(|| async { axum::http::StatusCode::OK }),
@@ -245,51 +237,41 @@ pub fn build_router(state: std::sync::Arc<AppState>) -> axum::Router {
 ///
 /// # Errors
 ///
-/// Propagates socket bind and serve failures, and any I/O error from
-/// canonicalising the served root.
+/// A missing or unusable directory argument, a malformed `PORT`, and socket
+/// bind and serve failures.
 pub async fn run() -> std::io::Result<()> {
     use axum::serve::ListenerExt as _;
 
     #[cfg(feature = "logging")]
     utils::logging::init();
 
-    let path_argument = std::env::args().nth(1).unwrap_or_else(|| {
-        eprintln!(
-            "Usage: {} <directory-path>",
-            std::env::args()
-                .next()
-                .unwrap_or_else(|| "server-rs".to_owned())
-        );
-        std::process::exit(1);
-    });
+    let base = base_argument(std::env::args_os())?;
+    check_base_path(&base)?;
 
-    let path = resolve_base_path(&path_argument);
-
-    let port = std::env::var("PORT")
-        .unwrap_or_else(|_| "8080".into())
-        .parse()
-        .unwrap_or(8080);
-
-    let state = std::sync::Arc::new(AppState::new(&path, utils::cache::Config::default())?);
+    let port = parse_port(std::env::var_os("PORT").as_deref())?;
+    let state = std::sync::Arc::new(AppState::new(&base, utils::cache::Config::default())?);
 
     #[cfg(feature = "stats")]
     start_cache_statistics_logger(state.clone());
 
-    start_fs_watcher(state.store.base().to_path_buf(), state.clone());
+    start_fs_watcher(state.clone());
+
+    log::info!(
+        "Starting server on port {port} serving path: {}",
+        state.store.base().display()
+    );
 
     let app = build_router(state);
-
-    log_info!("Starting server on port {} serving path: {:?}", port, &path);
-    let listener = tokio::net::TcpListener::bind(format!("0.0.0.0:{port}"))
+    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::UNSPECIFIED, port))
         .await?
         // Off by default in axum/tokio. Without it, any response written in
-        // more than one TCP segment - which every streamed `ServeFile` body
+        // more than one TCP segment - which every streamed body
         // is - stalls on Nagle's algorithm interacting with the peer's
         // delayed-ACK timer: ~40ms of dead time on every such request under
         // keep-alive, regardless of how fast the handler itself runs.
         .tap_io(|stream| {
             if let Err(e) = stream.set_nodelay(true) {
-                log_warn_with_context!(e, "Failed to set TCP_NODELAY on accepted connection");
+                log::warn!("Failed to set TCP_NODELAY on accepted connection: {e:?}");
             }
         });
     axum::serve(listener, app).await?;
@@ -297,44 +279,60 @@ pub async fn run() -> std::io::Result<()> {
     Ok(())
 }
 
-/// Validate the served root before anything else runs against it.
-///
-/// The root is canonicalised again inside [`utils::cache::Store::new`]; this
-/// pass exists to fail loudly, with a useful message, rather than as a bare
-/// I/O error out of `main`.
-pub fn resolve_base_path(argument: &str) -> std::path::PathBuf {
-    let base_path = std::path::Path::new(argument);
+/// The directory to serve: the one argument after the program's name.
+fn base_argument(
+    mut arguments: impl Iterator<Item = std::ffi::OsString>,
+) -> std::io::Result<std::path::PathBuf> {
+    let program = arguments.next().unwrap_or_else(|| "server-rs".into());
 
-    if !base_path.is_dir() {
-        log_error!("Provided path '{argument}' is not an existing directory");
-        std::process::exit(1);
-    }
-
-    match std::fs::symlink_metadata(base_path) {
-        Ok(metadata) if metadata.file_type().is_symlink() => {
-            log_error!("Provided path '{argument}' is a symlink");
-            std::process::exit(1);
-        }
-        Ok(_) => {}
-        Err(e) => {
-            log_error_with_context!(e, "Error accessing metadata for '{}'", argument);
-            std::process::exit(1);
-        }
-    }
-
-    match base_path.canonicalize() {
-        Ok(canonical) => canonical,
-        Err(e) => {
-            log_error_with_context!(e, "Failed to canonicalize path '{}'", argument);
-            std::process::exit(1);
-        }
-    }
+    arguments
+        .next()
+        .map(Into::into)
+        .ok_or_else(|| invalid_input(format!("Usage: {} <directory-path>", program.display())))
 }
 
-/// Watches `path` recursively, feeding file-system events to the cache and the
+fn invalid_input(message: String) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidInput, message)
+}
+
+/// The port `PORT` names, or 8080 without one.
+fn parse_port(value: Option<&std::ffi::OsStr>) -> std::io::Result<u16> {
+    let Some(value) = value else {
+        return Ok(8080);
+    };
+
+    value
+        .to_str()
+        .and_then(|value| value.parse().ok())
+        .ok_or_else(|| invalid_input(format!("PORT is not a port number: {}", value.display())))
+}
+
+/// Refuses a root that is not a directory, or is a symlink to one, with a
+/// message naming it. [`utils::cache::Store::new`] canonicalises it.
+fn check_base_path(path: &std::path::Path) -> std::io::Result<()> {
+    let kind = std::fs::symlink_metadata(path)
+        .map_err(|e| std::io::Error::new(e.kind(), format!("{}: {e}", path.display())))?
+        .file_type();
+
+    if kind.is_dir() {
+        return Ok(());
+    }
+
+    Err(invalid_input(format!(
+        "{} is {}",
+        path.display(),
+        if kind.is_symlink() {
+            "a symlink"
+        } else {
+            "not a directory"
+        }
+    )))
+}
+
+/// Watches the served root recursively, feeding file-system events to the cache and the
 /// change feed.
 ///
-/// `path` must be the canonical root: `notify` builds event paths by joining
+/// The watch is on the store's canonical root: `notify` builds event paths by joining
 /// the watched root with the on-disk name, so watching the canonical form is
 /// what makes event paths line up with the cache keys they invalidate.
 ///
@@ -346,8 +344,9 @@ pub fn resolve_base_path(argument: &str) -> std::path::PathBuf {
 /// On Windows it never goes live. When `ReadDirectoryChangesW` overflows its
 /// buffer, `notify` stops watching without reporting an error or a rescan, so
 /// the feed would go on vouching for a tree nobody is watching.
-pub fn start_fs_watcher(path: std::path::PathBuf, state: std::sync::Arc<AppState>) {
+pub fn start_fs_watcher(state: std::sync::Arc<AppState>) {
     tokio::spawn(async move {
+        let path = state.store.base();
         let (tx, rx) = tokio::sync::mpsc::channel(1024);
 
         let watching = notify_debouncer_full::new_debouncer(
@@ -355,14 +354,14 @@ pub fn start_fs_watcher(path: std::path::PathBuf, state: std::sync::Arc<AppState
             None,
             move |res| {
                 if let Err(e) = tx.blocking_send(res) {
-                    log_error_with_context!(e, "watch send error");
+                    log::error!("watch send error: {e:?}");
                 }
             },
         )
         .and_then(|mut debouncer| {
             debouncer
                 .watch(
-                    &path,
+                    path,
                     notify_debouncer_full::notify::RecursiveMode::Recursive,
                 )
                 .map(|()| debouncer)
@@ -372,13 +371,16 @@ pub fn start_fs_watcher(path: std::path::PathBuf, state: std::sync::Arc<AppState
         let _debouncer = match watching {
             Ok(debouncer) => debouncer,
             Err(e) => {
-                log_error_with_context!(e, "Failed to watch {:?}; the change feed stays off", path);
+                log::error!(
+                    "Failed to watch {}; the change feed stays off: {e:?}",
+                    path.display()
+                );
                 return;
             }
         };
 
         if cfg!(windows) {
-            log_warn!("The change feed is not supported on Windows and stays off");
+            log::warn!("The change feed is not supported on Windows and stays off");
         } else {
             state.store.go_live();
         }
@@ -398,7 +400,7 @@ async fn receive_fs_events(
             Ok(events) => utils::cache::handle_fs_events(&events, &state.store).await,
             Err(errors) => {
                 for e in errors {
-                    log_error_with_context!(e, "watch receive error; the change feed stops");
+                    log::error!("watch receive error; the change feed stops: {e:?}");
                 }
 
                 state.store.invalidate_all();
@@ -424,7 +426,7 @@ fn start_cache_statistics_logger(state: std::sync::Arc<AppState>) {
             let total = hits + misses;
 
             if total == 0 {
-                log_info!("Cache Statistics: No data yet (Hits=0, Misses=0)");
+                log::info!("Cache Statistics: No data yet (Hits=0, Misses=0)");
                 continue;
             }
 
@@ -434,7 +436,7 @@ fn start_cache_statistics_logger(state: std::sync::Arc<AppState>) {
             let whole_percent = hit_rate_basis_points / 100;
             let fractional_percent = hit_rate_basis_points % 100;
 
-            log_info!(
+            log::info!(
                 "Cache Statistics: Hits={hits}, Misses={misses}, Hit Rate={whole_percent}.{fractional_percent:02}%, Total={total}"
             );
         }
@@ -1002,6 +1004,52 @@ mod tests {
         );
     }
 
+    mod startup {
+        use std::ffi::OsStr;
+
+        #[test]
+        fn a_port_that_is_not_one_is_refused_rather_than_ignored() {
+            assert_eq!(crate::parse_port(None).unwrap(), 8080);
+            assert_eq!(crate::parse_port(Some(OsStr::new("9000"))).unwrap(), 9000);
+
+            for malformed in ["", "http", "80 ", "-1", "65536"] {
+                assert!(
+                    crate::parse_port(Some(OsStr::new(malformed))).is_err(),
+                    "{malformed:?}"
+                );
+            }
+        }
+
+        #[test]
+        fn only_a_real_directory_can_be_served() {
+            let temp = tempfile::tempdir().unwrap();
+            let file = temp.path().join("file");
+            std::fs::write(&file, b"x").unwrap();
+
+            crate::check_base_path(temp.path()).unwrap();
+
+            for (path, said) in [
+                (file, "not a directory"),
+                (temp.path().join("absent"), "absent"),
+            ] {
+                let error = crate::check_base_path(&path).unwrap_err().to_string();
+                assert!(error.contains(said), "{error}");
+            }
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn a_symlink_to_a_directory_is_not_served() {
+            let temp = tempfile::tempdir().unwrap();
+            let link = temp.path().join("link");
+            std::fs::create_dir(temp.path().join("target")).unwrap();
+            std::os::unix::fs::symlink("target", &link).unwrap();
+
+            let error = crate::check_base_path(&link).unwrap_err().to_string();
+            assert!(error.contains("a symlink"), "{error}");
+        }
+    }
+
     mod extract_path {
         use super::*;
 
@@ -1175,12 +1223,10 @@ mod tests {
             let fb_file = flatbuffers::root::<DirectoryEntryMetadata>(&bytes).unwrap();
 
             // Verify file timestamps from get_dir_entry_info
-            let file_created_expected = crate::utils::windows::time::IntoFileTime::into_file_time(
-                file_meta.created().unwrap(),
-            );
-            let file_modified_expected = crate::utils::windows::time::IntoFileTime::into_file_time(
-                file_meta.modified().unwrap(),
-            );
+            let file_created_expected =
+                crate::utils::windows::time::file_time(file_meta.created().unwrap());
+            let file_modified_expected =
+                crate::utils::windows::time::file_time(file_meta.modified().unwrap());
 
             assert_eq!(fb_file.created(), file_created_expected);
             assert_eq!(fb_file.modified(), file_modified_expected);
@@ -1204,13 +1250,10 @@ mod tests {
             );
 
             // Verify subdirectory timestamps
-            let subdir_created_expected = crate::utils::windows::time::IntoFileTime::into_file_time(
-                subdir_meta.created().unwrap(),
-            );
+            let subdir_created_expected =
+                crate::utils::windows::time::file_time(subdir_meta.created().unwrap());
             let subdir_modified_expected =
-                crate::utils::windows::time::IntoFileTime::into_file_time(
-                    subdir_meta.modified().unwrap(),
-                );
+                crate::utils::windows::time::file_time(subdir_meta.modified().unwrap());
 
             let dir_index = fb_dir
                 .subdirectories()
@@ -1376,13 +1419,10 @@ mod tests {
             // obtain file metadata like creation time
             let metadata = fs::metadata(&directory_path).unwrap();
 
-            let created_secs = crate::utils::windows::time::IntoFileTime::into_file_time(
-                metadata.created().unwrap(),
-            );
+            let created_secs = crate::utils::windows::time::file_time(metadata.created().unwrap());
 
-            let modified_secs = crate::utils::windows::time::IntoFileTime::into_file_time(
-                metadata.modified().unwrap(),
-            );
+            let modified_secs =
+                crate::utils::windows::time::file_time(metadata.modified().unwrap());
 
             let mut app = Router::new()
                 .route(
@@ -4021,7 +4061,7 @@ mod tests {
             let temp = tempfile::tempdir().unwrap();
             let state = setup_test_env(temp.path());
 
-            start_fs_watcher(state.store.base().to_path_buf(), state.clone());
+            start_fs_watcher(state.clone());
 
             tokio::time::timeout(std::time::Duration::from_secs(5), async {
                 while !state.store.feed().is_live() {
