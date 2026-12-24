@@ -34,6 +34,8 @@
 //! [`Config::feed_hold`]: crate::utils::cache::Config::feed_hold
 
 use crate::generated::blorg_meta_flat as fb;
+#[cfg(test)]
+use crate::utils::interleave::{Shared, step};
 use bytes::Bytes;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -137,12 +139,16 @@ impl Feed {
     /// Open a generation. Called before the batch's invalidations run, so that
     /// a load started before this point is seen to have been overtaken.
     pub fn begin(&self) -> u64 {
+        #[cfg(test)]
+        step(Shared::Begin);
         self.begun.fetch_add(1, Ordering::SeqCst) + 1
     }
 
     /// The generation a load starting now is stamped with.
     #[inline]
     pub fn current(&self) -> u64 {
+        #[cfg(test)]
+        step(Shared::Stamp);
         self.begun.load(Ordering::SeqCst)
     }
 
@@ -157,11 +163,15 @@ impl Feed {
     /// such happens-before edge; a read-modify-write on the same counter does.
     #[inline]
     pub fn unchanged_since(&self, generation: u64) -> bool {
+        #[cfg(test)]
+        step(Shared::Vouch);
         self.begun.fetch_add(0, Ordering::SeqCst) == generation
     }
 
     /// Record what a generation changed, then wake whoever is waiting on it.
     pub fn publish(&self, generation: u64, changes: Vec<(Box<str>, Kind)>) {
+        #[cfg(test)]
+        step(Shared::Published { moved: true });
         let mut history = self.lock();
 
         for (path, kind) in changes {
@@ -184,6 +194,8 @@ impl Feed {
 
     /// Publish a generation that tells every client to start over.
     pub fn publish_reset(&self, generation: u64) {
+        #[cfg(test)]
+        step(Shared::Published { moved: true });
         let mut history = self.lock();
         history.changes.clear();
         history.floor = generation;

@@ -434,3 +434,77 @@ fn common(representation: &Representation, status: StatusCode) -> axum::http::re
 
     builder
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use http_body_util::BodyExt as _;
+    use std::io::{Read as _, Seek as _, Write as _};
+
+    /// Leaves as many idle buffers as are kept, each holding another file's
+    /// bytes.
+    fn fill_idle_chunks() {
+        let chunks: Vec<Chunk> = (0..MAX_IDLE_CHUNKS)
+            .map(|_| {
+                let mut chunk = Chunk::take();
+                chunk.buffer.fill(0xAA);
+                chunk.filled = STREAM_CHUNK;
+                chunk
+            })
+            .collect();
+        drop(chunks);
+    }
+
+    // A recycled buffer still holds what the last response sent. A body is the
+    // file's own bytes either side of every place a chunk can end.
+    #[tokio::test]
+    async fn a_recycled_buffer_sends_nothing_of_its_last_response() {
+        let mut file = tempfile::tempfile().unwrap();
+        let bytes: Vec<u8> = (0..113).cycle().take(2 * STREAM_CHUNK + 2).collect();
+        file.write_all(&bytes).unwrap();
+
+        for length in [
+            1,
+            STREAM_CHUNK - 1,
+            STREAM_CHUNK,
+            STREAM_CHUNK + 1,
+            bytes.len() - 1,
+        ] {
+            for start in [0, 1] {
+                fill_idle_chunks();
+                file.seek(std::io::SeekFrom::Start(start as u64)).unwrap();
+
+                let body = stream(file.try_clone().unwrap(), length as u64);
+                let sent = body.collect().await.unwrap().to_bytes();
+
+                assert!(
+                    sent == bytes[start..start + length],
+                    "{length} from {start}"
+                );
+            }
+        }
+    }
+
+    // A read can return less than there is room for.
+    #[tokio::test]
+    async fn a_short_read_sends_only_what_it_read() {
+        fill_idle_chunks();
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(b"short").unwrap();
+        file.rewind().unwrap();
+
+        let (mut file, chunk) = read_chunk(file, STREAM_CHUNK as u64).await.unwrap();
+
+        assert_eq!(chunk.as_ref(), b"short");
+        assert_eq!(file.read(&mut [0]).unwrap(), 0);
+    }
+
+    // A burst of responses must not leave its buffers behind for good.
+    #[test]
+    fn idle_buffers_are_bounded() {
+        let burst: Vec<Chunk> = (0..2 * MAX_IDLE_CHUNKS).map(|_| Chunk::take()).collect();
+        drop(burst);
+
+        assert!(IDLE_CHUNKS.lock().unwrap().len() <= MAX_IDLE_CHUNKS);
+    }
+}
