@@ -38,7 +38,12 @@ use crate::generated::blorg_meta_flat as fb;
 use crate::utils::interleave::{Shared, step};
 use bytes::Bytes;
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(not(all(test, weak_memory)))]
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+#[cfg(all(test, weak_memory))]
+use loom::sync::atomic::AtomicU64;
 
 /// What happened to a path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -363,4 +368,86 @@ fn fresh_epoch() -> u64 {
         });
 
     (nanos ^ u64::from(std::process::id()).rotate_left(32)) | 1
+}
+
+/// Every way weak memory allows a load and the changes that overtake it to run,
+/// on the real counter and explored by loom. `utils::interleave` tries the real
+/// cache's orders one step at a time; this one lets each processor see the
+/// others' writes late. rust.yml builds it with `--cfg weak_memory`.
+#[cfg(all(test, weak_memory))]
+mod tests {
+    use super::*;
+    use loom::sync::Arc;
+
+    /// No entry in the slot.
+    const EMPTY: u64 = 0;
+
+    /// What a load reads and where it caches it, with no more ordering between
+    /// threads than an entry handed from one to another needs. moka gives at
+    /// least that.
+    struct Model {
+        feed: Feed,
+        disk: AtomicU64,
+        slot: AtomicU64,
+    }
+
+    impl Model {
+        fn new() -> Self {
+            Self {
+                feed: Feed::new(1, std::time::Duration::ZERO),
+                disk: AtomicU64::new(0),
+                slot: AtomicU64::new(EMPTY),
+            }
+        }
+
+        /// `Store::load` on a miss. An entry is what was read, and one.
+        fn load(&self) {
+            let generation = self.feed.current();
+            let read = self.disk.load(Ordering::Relaxed);
+            self.slot.store(read + 1, Ordering::Release);
+
+            if !self.feed.unchanged_since(generation) {
+                self.slot.store(EMPTY, Ordering::Release);
+            }
+        }
+
+        /// A change to the disk, and `handle_fs_events` on being told of it.
+        fn change(&self) {
+            self.disk.fetch_add(1, Ordering::Relaxed);
+            self.feed.begin();
+
+            if self.slot.load(Ordering::Acquire) != EMPTY {
+                self.slot.store(EMPTY, Ordering::Release);
+            }
+        }
+    }
+
+    // What is still cached once every change has been handled is what every
+    // later request is told it may keep.
+    fn nothing_stale_stays_after(changes: u64) {
+        loom::model(move || {
+            let model = Arc::new(Model::new());
+            let loading = Arc::clone(&model);
+            let load = loom::thread::spawn(move || loading.load());
+
+            for _ in 0..changes {
+                model.change();
+            }
+
+            load.join().unwrap();
+
+            let cached = model.slot.load(Ordering::Acquire);
+            assert!(cached == EMPTY || cached == changes + 1, "{cached}");
+        });
+    }
+
+    #[test]
+    fn no_reordering_keeps_an_answer_a_change_made_stale() {
+        nothing_stale_stays_after(1);
+    }
+
+    #[test]
+    fn nor_one_that_two_changes_made_stale() {
+        nothing_stale_stays_after(2);
+    }
 }

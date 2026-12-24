@@ -499,6 +499,136 @@ mod tests {
         assert_eq!(file.read(&mut [0]).unwrap(), 0);
     }
 
+    /// Every way to split `total` bytes into reads of at least one.
+    #[cfg(target_os = "linux")]
+    fn splits(total: usize) -> Vec<Vec<usize>> {
+        if total == 0 {
+            return vec![Vec::new()];
+        }
+
+        (1..=total)
+            .flat_map(|first| {
+                splits(total - first).into_iter().map(move |mut rest| {
+                    rest.insert(0, first);
+                    rest
+                })
+            })
+            .collect()
+    }
+
+    /// One response's chunks, read from a pipe so that each read falls as short
+    /// as `reads` has it. Every byte is its own, so a chunk that shared its
+    /// buffer with another, or sent more of it than was read, would show.
+    #[cfg(target_os = "linux")]
+    struct Streaming {
+        reads: std::collections::VecDeque<usize>,
+        file: Option<std::fs::File>,
+        pipe: std::io::PipeWriter,
+        next: u8,
+        sending: std::collections::VecDeque<(Chunk, Vec<u8>)>,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Streaming {
+        fn new(reads: &[usize], next: u8) -> Self {
+            let (end, pipe) = std::io::pipe().unwrap();
+
+            Self {
+                reads: reads.iter().copied().collect(),
+                file: Some(std::os::fd::OwnedFd::from(end).into()),
+                pipe,
+                next,
+                sending: std::collections::VecDeque::new(),
+            }
+        }
+
+        async fn read(&mut self) {
+            let count = self.reads.pop_front().unwrap();
+            let bytes: Vec<u8> = (self.next..).take(count).collect();
+            self.next += u8::try_from(count).unwrap();
+            self.pipe.write_all(&bytes).unwrap();
+
+            let file = self.file.take().unwrap();
+            let (file, chunk) = read_chunk(file, STREAM_CHUNK as u64).await.unwrap();
+            self.file = Some(file);
+            self.sending.push_back((chunk, bytes));
+        }
+    }
+
+    // Every order in which two responses of three bytes can be read and sent,
+    // however short each read falls. A chunk still being sent keeps its own
+    // bytes, whatever happens to the buffers beside it.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn no_order_of_two_responses_changes_a_chunk_still_being_sent() {
+        let mut orders = 0;
+
+        for reads in splits(3).iter().flat_map(|first| {
+            splits(3)
+                .into_iter()
+                .map(move |second| [first.clone(), second])
+        }) {
+            // Each choice of an order, with how many there were to make.
+            let mut path: Vec<(usize, usize)> = Vec::new();
+
+            loop {
+                let mut responses = [
+                    Streaming::new(&reads[0], 0x10),
+                    Streaming::new(&reads[1], 0x20),
+                ];
+                let mut depth = 0;
+
+                loop {
+                    let ready: Vec<(usize, bool)> = responses
+                        .iter()
+                        .enumerate()
+                        .flat_map(|(at, response)| {
+                            [
+                                (at, true, !response.reads.is_empty()),
+                                (at, false, !response.sending.is_empty()),
+                            ]
+                        })
+                        .filter_map(|(at, read, can)| can.then_some((at, read)))
+                        .collect();
+
+                    if ready.is_empty() {
+                        break;
+                    }
+
+                    if depth == path.len() {
+                        path.push((0, ready.len()));
+                    }
+
+                    let (at, read) = ready[path[depth].0];
+                    depth += 1;
+
+                    if read {
+                        responses[at].read().await;
+                    } else {
+                        responses[at].sending.pop_front();
+                    }
+
+                    for (chunk, bytes) in responses.iter().flat_map(|response| &response.sending) {
+                        assert_eq!(chunk.as_ref(), bytes);
+                    }
+                }
+
+                orders += 1;
+
+                while path.last().is_some_and(|(chosen, of)| chosen + 1 == *of) {
+                    path.pop();
+                }
+
+                let Some((chosen, _)) = path.last_mut() else {
+                    break;
+                };
+                *chosen += 1;
+            }
+        }
+
+        println!("{orders} orders");
+    }
+
     // A burst of responses must not leave its buffers behind for good.
     #[test]
     fn idle_buffers_are_bounded() {

@@ -79,6 +79,12 @@ jobs:
       if: matrix.feature == 'stats'
       run: cargo test --release --lib -- --ignored --nocapture
 
+    - name: Every order weak memory allows
+      if: matrix.feature == 'stats'
+      env:
+        RUSTFLAGS: --cfg weak_memory
+      run: cargo test --lib --target-dir target/weak-memory utils::feed::
+
     - name: Clippy ${{ github.repository }}
       run: |
         if [ "${{ matrix.feature }}" = "no-default-features" ]; then
