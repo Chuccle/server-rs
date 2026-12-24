@@ -44,8 +44,11 @@
 
 use crate::error::AppError;
 use crate::utils::feed::{Feed, Kind};
+#[cfg(test)]
+use crate::utils::interleave::{self, RandomState};
 use crate::utils::{flat, meta::RawMeta, path};
 use bytes::Bytes;
+#[cfg(not(test))]
 use foldhash::fast::RandomState;
 use futures_util::future::join_all;
 use std::collections::HashSet;
@@ -840,6 +843,8 @@ impl Store {
 
     /// Drop everything. Used when the watcher reports it lost track of events.
     pub fn invalidate_all(&self) {
+        #[cfg(test)]
+        interleave::step(interleave::Shared::Cache(None));
         self.resolved.invalidate_all();
         self.dirs.invalidate_all();
         self.contents.invalidate_all();
@@ -915,6 +920,9 @@ async fn drop_if<K, V>(
     K: Hash + Eq + Send + Sync + 'static,
     V: Send + Sync + 'static,
 {
+    #[cfg(test)]
+    interleave::step(interleave::Shared::Cache(None));
+
     for (key, entry) in cache {
         if gone(&key, &entry.value) {
             cache.invalidate(&*key).await;
@@ -1130,6 +1138,193 @@ pub async fn handle_fs_events(events: &[notify_debouncer_full::DebouncedEvent], 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use interleave::{Shared, step};
+    use notify_debouncer_full::DebouncedEvent;
+    use notify_debouncer_full::notify::event::{Event, EventKind, Flag, ModifyKind, RenameMode};
+    use std::sync::atomic::AtomicU64;
+
+    /// The cache of contents is a store's third.
+    const CONTENTS: usize = 2;
+
+    /// The file before the changes to it.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Before {
+        /// The first change creates it.
+        Absent,
+        Uncached,
+        Cached,
+    }
+
+    /// What a request is answered with, whether that was vouched for, and
+    /// the newest generation published when it began. Not found is an answer
+    /// of 0, held to what a vouched one is: nothing in it says it may be stale.
+    async fn request(
+        store: &Store,
+        file: &Path,
+        disk: &AtomicU64,
+        metadata: &std::fs::Metadata,
+        before: Before,
+    ) -> (u64, Freshness, u64) {
+        step(Shared::Published { moved: false });
+        let published = store.feed.poll(0, 0).await.unwrap().generation;
+
+        let loader = async {
+            step(Shared::Disk);
+            let read = disk.load(Ordering::SeqCst);
+            step(Shared::Cache(Some(CONTENTS)));
+
+            if before == Before::Absent && read == 0 {
+                return Err(AppError::NotFound);
+            }
+
+            Ok(Content::Resident(Arc::new(FileNode {
+                data: Bytes::copy_from_slice(&read.to_le_bytes()),
+                representation: crate::utils::http::Representation::of(file, metadata, 8),
+            })))
+        };
+        let (entry, _, freshness) = match store.load(&store.contents, file, loader).await {
+            Ok(answer) => answer,
+            Err(error) => {
+                assert_eq!(error, AppError::NotFound);
+                return (0, Freshness::Vouched, published);
+            }
+        };
+
+        let Content::Resident(node) = &entry.value else {
+            unreachable!("the loader returns nothing else");
+        };
+
+        (
+            u64::from_le_bytes((*node.data).try_into().unwrap()),
+            freshness,
+            published,
+        )
+    }
+
+    /// Runs every order of some requests for one file and the events of some
+    /// changes to it, each of which the watcher reports as `report` has it.
+    /// The real `Store::load` and `handle_fs_events` do the work; the file is a
+    /// number that each change raises by one, which is also the generation that
+    /// reports it.
+    fn every_order_of(
+        report: fn(&Path) -> Event,
+        before: Before,
+        requests: usize,
+        changes: u64,
+    ) -> usize {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .build()
+            .unwrap();
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("dir")).unwrap();
+        std::fs::write(root.path().join("dir/file"), b"").unwrap();
+        let metadata = root.path().join("dir/file").metadata().unwrap();
+
+        interleave::explore(|| {
+            let store = Arc::new(Store::new(root.path(), Config::default()).unwrap());
+            store.feed.go_live();
+            let file = store.base.join("dir/file");
+            let disk = Arc::new(AtomicU64::new(0));
+
+            if before == Before::Cached {
+                interleave::block_on(request(&store, &file, &disk, &metadata, before));
+            }
+
+            let mut threads: Vec<Box<dyn FnOnce() + Send>> = Vec::new();
+
+            for _ in 0..requests {
+                let (store, file, disk) = (store.clone(), file.clone(), disk.clone());
+                let metadata = metadata.clone();
+
+                threads.push(Box::new(move || {
+                    let (read, freshness, published) =
+                        interleave::block_on(request(&store, &file, &disk, &metadata, before));
+
+                    assert!(
+                        freshness == Freshness::Unvouched || read >= published,
+                        "vouched for {read} to a client that had applied {published}"
+                    );
+                }));
+            }
+
+            let watcher = (store.clone(), disk.clone(), runtime.handle().clone());
+
+            threads.push(Box::new(move || {
+                let (store, disk, runtime) = watcher;
+                let event = report(&store.base.join("dir/file"));
+                let events = [DebouncedEvent::new(event, std::time::Instant::now())];
+
+                for _ in 0..changes {
+                    step(Shared::Disk);
+                    disk.fetch_add(1, Ordering::SeqCst);
+                    runtime.block_on(handle_fs_events(&events, &store));
+                }
+            }));
+
+            let metadata = &metadata;
+
+            (threads, move || {
+                let ask = || interleave::block_on(request(&store, &file, &disk, metadata, before));
+                let (read, freshness, _) = ask();
+
+                assert!(
+                    freshness == Freshness::Unvouched || read == changes,
+                    "{read} was kept past every change"
+                );
+                assert_eq!(ask(), (changes, Freshness::Vouched, changes));
+            })
+        })
+    }
+
+    /// What a watcher can report a change to the file as, which are the three
+    /// ways to drop what it made stale: the paths an event names, everything
+    /// beneath them, and everything there is.
+    const REPORTS: [fn(&Path) -> Event; 3] = [
+        |file| Event::new(EventKind::Modify(ModifyKind::Any)).add_path(file.to_path_buf()),
+        |file| {
+            Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::Any)))
+                .add_path(file.parent().unwrap().to_path_buf())
+        },
+        |_| Event::new(EventKind::Other).set_flag(Flag::Rescan),
+    ];
+
+    // An answer vouched for after the change that made it stale was published
+    // is one a client keeps for good.
+    #[test]
+    fn no_order_of_a_request_and_a_change_vouches_for_a_stale_answer() {
+        for report in REPORTS {
+            for before in [Before::Absent, Before::Uncached, Before::Cached] {
+                every_order_of(report, before, 1, 1);
+            }
+        }
+    }
+
+    // A second change can overtake the load that the first one caused.
+    #[test]
+    #[ignore = "takes a minute; rust.yml runs it"]
+    fn no_order_of_a_request_and_two_changes_vouches_for_a_stale_answer() {
+        for report in REPORTS {
+            println!("{} orders", every_order_of(report, Before::Uncached, 1, 2));
+        }
+    }
+
+    // Requests that miss together share one load, which may have begun before
+    // the change that the later of them comes after. How the change is dropped
+    // makes no difference to that, and a rename's has too many orders to run.
+    #[test]
+    #[ignore = "takes a minute; rust.yml runs it"]
+    fn no_order_of_two_requests_and_a_change_vouches_for_a_stale_answer() {
+        let [in_place, _, rescan] = REPORTS;
+
+        for (report, before) in [
+            (in_place, Before::Uncached),
+            (rescan, Before::Uncached),
+            (rescan, Before::Absent),
+        ] {
+            println!("{} orders", every_order_of(report, before, 2, 1));
+        }
+    }
 
     // Make the parent listing miss while preserving warm resolution. This
     // forces the real direct-stat fallback rather than serving safe old bytes.
