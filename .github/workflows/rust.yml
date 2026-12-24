@@ -83,7 +83,7 @@ jobs:
       if: matrix.feature == 'stats'
       env:
         RUSTFLAGS: --cfg weak_memory
-      run: cargo test --lib --target-dir target/weak-memory utils::feed::
+      run: cargo test --lib --target-dir target/weak-memory utils::feed
 
     - name: Clippy ${{ github.repository }}
       run: |
