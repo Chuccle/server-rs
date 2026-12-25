@@ -43,7 +43,7 @@
 //! not the one the client asked by.
 
 use crate::error::AppError;
-use crate::utils::feed::{Feed, Kind};
+use crate::utils::feed::{Feed, Kind, Stamp};
 use crate::utils::{flat, meta::RawMeta, path};
 use bytes::Bytes;
 use foldhash::fast::RandomState;
@@ -51,7 +51,6 @@ use futures_util::future::join_all;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Whether a response was assembled without touching the filesystem.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -309,20 +308,18 @@ pub struct FileNode {
 /// staleness; with it, a client that has already applied the change would keep
 /// the stale answer indefinitely. So an entry is vouched for only once
 /// something has seen that no generation began after its stamp - see
-/// [`Store::vouch`] - and an entry that cannot be is dropped rather than
+/// [`Feed::vouch`] - and an entry that cannot be is dropped rather than
 /// served as current.
 pub struct Stamped<T> {
     pub value: T,
-    generation: u64,
-    vouched: AtomicBool,
+    stamp: Stamp,
 }
 
 impl<T> Stamped<T> {
     fn new(value: T, generation: u64) -> Arc<Self> {
         Arc::new(Self {
             value,
-            generation,
-            vouched: AtomicBool::new(false),
+            stamp: Stamp::from(generation),
         })
     }
 }
@@ -479,24 +476,9 @@ impl Store {
         &self.feed
     }
 
-    /// Whether `entry` may be handed out as current.
-    ///
-    /// Called after the entry is in the cache. If no generation began since its
-    /// load did, any that begins later invalidates after it begins - so after
-    /// this check, and after the insert before it - and will remove the entry
-    /// if it changed. Once vouched, an entry stays vouched: the argument does
-    /// not depend on who asks.
+    /// Whether `entry`, which is in the cache, may be handed out as current.
     fn vouch<T>(&self, entry: &Stamped<T>) -> bool {
-        if entry.vouched.load(Ordering::Acquire) {
-            return true;
-        }
-
-        if self.feed.unchanged_since(entry.generation) {
-            entry.vouched.store(true, Ordering::Release);
-            return true;
-        }
-
-        false
+        self.feed.vouch(&entry.stamp)
     }
 
     /// The paths a client knows these by, spelled as a request would spell them.
@@ -1124,6 +1106,7 @@ pub async fn handle_fs_events(events: &[notify_debouncer_full::DebouncedEvent], 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::Ordering;
 
     // Make the parent listing miss while preserving warm resolution. This
     // forces the real direct-stat fallback rather than serving safe old bytes.
