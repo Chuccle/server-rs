@@ -801,9 +801,18 @@ impl Store {
             (Content::Resident(node), _) => Served::Resident(node),
             (Content::Streamed, Some(file)) => Served::Streamed(file, path.into_owned()),
             (Content::Streamed, None) => {
-                let (root, path) = (Arc::clone(&self.root), path.into_owned());
-                spawn_blocking(move || Ok::<_, AppError>(Served::Streamed(root.open(&path)?, path)))
+                let path = path.into_owned();
+
+                // Only an open that might wait takes a trip to the blocking pool.
+                if let Some(file) = self.root.open_now(&path) {
+                    Served::Streamed(file, path)
+                } else {
+                    let root = Arc::clone(&self.root);
+                    spawn_blocking(move || {
+                        Ok::<_, AppError>(Served::Streamed(root.open(&path)?, path))
+                    })
                     .await??
+                }
             }
         };
 
@@ -1187,6 +1196,26 @@ mod tests {
             // Finding out where the path leads is one, which only the first does.
             assert_eq!(walks(), 1 + request);
         }
+    }
+
+    // The second request comes outside a runtime, where a trip to the blocking
+    // pool panics.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_cached_file_is_opened_without_the_blocking_pool() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("file"), b"streamed").unwrap();
+        let config = Config {
+            max_resident_file_bytes: 4,
+            ..Config::default()
+        };
+        let store = Store::new(root.path(), config).unwrap();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(store.file_content("file")).unwrap();
+
+        let served = futures_util::FutureExt::now_or_never(store.file_content("file"));
+        let (served, _) = served.expect("no wait").unwrap();
+        assert!(matches!(served, Served::Streamed(..)));
     }
 
     // The sweep matches an entry by its ancestors, so it has to find a root at
