@@ -403,8 +403,7 @@ async fn receive_fs_events(
                     log::error!("watch receive error; the change feed stops: {e:?}");
                 }
 
-                state.store.invalidate_all();
-                state.store.feed().fail();
+                state.store.fail();
             }
         }
     }
@@ -4020,7 +4019,7 @@ mod tests {
             });
 
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-            state.store.feed().fail();
+            state.store.fail();
 
             let response = tokio::time::timeout(std::time::Duration::from_secs(5), waiting)
                 .await

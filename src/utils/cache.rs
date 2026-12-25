@@ -511,6 +511,11 @@ impl Store {
             loop {
                 let stamped = async {
                     let outcome = loader.as_mut().await;
+                    // `moka` only hides an entry that expired or that
+                    // `invalidate_all` dropped, and replacing one shows it
+                    // again for a moment. A change since may have made it
+                    // stale without finding it, so it has to be gone first.
+                    cache.invalidate(key).await;
                     outcome
                         .map(|value| Stamped::new(value, generation))
                         .map_err(|error| (error, generation))
@@ -818,21 +823,26 @@ impl Store {
     }
 
     /// The watch is in place, so the feed can start vouching. Whatever was
-    /// loaded before it was may already be stale with no event to say so:
-    /// drop it under a new generation, so a load still running is overtaken,
-    /// and start every client over from there.
+    /// loaded before it was may already be stale with no event to say so, so
+    /// it is dropped first, and every client starts over from there.
     pub fn go_live(&self) {
-        let generation = self.feed.begin();
-        self.invalidate_all();
+        self.reset(self.feed.begin());
         self.feed.go_live();
-        self.feed.publish_reset(generation);
     }
 
-    /// Drop everything. Used when the watcher reports it lost track of events.
-    pub fn invalidate_all(&self) {
+    /// The watcher failed, so nothing will say what goes stale from here on.
+    pub fn fail(&self) {
+        self.feed.fail();
+        self.reset(self.feed.begin());
+    }
+
+    /// Drop everything, under a generation already begun, and have every client
+    /// do the same.
+    fn reset(&self, generation: u64) {
         self.resolved.invalidate_all();
         self.dirs.invalidate_all();
         self.contents.invalidate_all();
+        self.feed.publish_reset(generation);
     }
 
     /// A file's bytes changed but its position in the tree did not: drop its
@@ -1037,9 +1047,7 @@ pub async fn handle_fs_events(events: &[notify_debouncer_full::DebouncedEvent], 
 
         if event.need_rescan() {
             log::warn!("File watch rescan flag received, dropping all cached state");
-            let generation = store.feed.begin();
-            store.invalidate_all();
-            store.feed.publish_reset(generation);
+            store.reset(store.feed.begin());
             return;
         }
 
@@ -1121,6 +1129,40 @@ pub async fn handle_fs_events(events: &[notify_debouncer_full::DebouncedEvent], 
 mod tests {
     use super::*;
     use std::sync::atomic::Ordering;
+
+    /// Fails a test that has `moka` replace an entry, rather than insert one
+    /// where there is none.
+    struct NeverReplaced;
+
+    impl moka::Expiry<PathBuf, Arc<Stamped<Content>>> for NeverReplaced {
+        fn expire_after_update(
+            &self,
+            _: &PathBuf,
+            _: &Arc<Stamped<Content>>,
+            _: std::time::Instant,
+            _: Option<std::time::Duration>,
+        ) -> Option<std::time::Duration> {
+            panic!("the entry being replaced could be found again");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_entry_moka_hides_is_gone_before_another_takes_its_place() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("file"), b"").unwrap();
+
+        for time_to_live in [std::time::Duration::ZERO, Config::default().time_to_live] {
+            let mut store = Store::new(root.path(), Config::default()).unwrap();
+            store.contents = moka::future::Cache::builder()
+                .time_to_live(time_to_live)
+                .expire_after(NeverReplaced)
+                .build_with_hasher(RandomState::default());
+
+            store.file_content("file").await.unwrap();
+            store.reset(store.feed.begin());
+            store.file_content("file").await.unwrap();
+        }
+    }
 
     // Make the parent listing miss while preserving warm resolution. This
     // forces the real direct-stat fallback rather than serving safe old bytes.
