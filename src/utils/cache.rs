@@ -1378,6 +1378,9 @@ mod tests {
         }
     }
 
+    // A file reads past the size its metadata gave, as one that grows between
+    // the two does. procfs reports its files as empty.
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_resident_load_stops_at_the_limit() {
         let base = std::fs::canonicalize("/proc/self").unwrap();
