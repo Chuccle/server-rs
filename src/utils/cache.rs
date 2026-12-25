@@ -49,6 +49,7 @@ use bytes::Bytes;
 use foldhash::fast::RandomState;
 use futures_util::future::join_all;
 use std::collections::HashSet;
+use std::hash::Hash;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -481,6 +482,65 @@ impl Store {
         self.feed.vouch(&entry.stamp)
     }
 
+    /// `key`'s entry in `cache`, from `loader` when it is not there. Requests
+    /// that miss together share one load. A failure is not cached, and nor is
+    /// an entry the feed cannot vouch for, which this request alone is
+    /// answered with. A load shared from an earlier generation than this request
+    /// may be of what has since changed, even one vouched for since it ended,
+    /// so the request looks again.
+    ///
+    /// The generation is read before the load starts, which is what
+    /// [`Feed::vouch`] rests on.
+    async fn load<K, Q, V>(
+        &self,
+        cache: &moka::future::Cache<K, Arc<Stamped<V>>, RandomState>,
+        key: &Q,
+        loader: impl Future<Output = Result<V, AppError>> + Send,
+    ) -> Result<(Arc<Stamped<V>>, Origin, Freshness), AppError>
+    where
+        K: std::borrow::Borrow<Q> + Hash + Eq + Send + Sync + 'static,
+        Q: ToOwned<Owned = K> + Hash + Eq + Sync + ?Sized,
+        V: Send + Sync + 'static,
+    {
+        let (entry, origin) = if let Some(entry) = cache.get(key).await {
+            (entry, Origin::Cache)
+        } else {
+            let generation = self.feed.current();
+            let mut loader = std::pin::pin!(loader);
+
+            loop {
+                let stamped = async {
+                    let outcome = loader.as_mut().await;
+                    outcome
+                        .map(|value| Stamped::new(value, generation))
+                        .map_err(|error| (error, generation))
+                };
+
+                match cache.try_get_with(key.to_owned(), stamped).await {
+                    Ok(entry) if entry.stamp.generation >= generation => {
+                        break (entry, Origin::Filesystem);
+                    }
+                    Err(failure) if failure.1 >= generation => return Err(failure.0),
+                    Ok(_) | Err(_) => {}
+                }
+
+                // What was shared may be in the cache for good reason: nothing
+                // has changed it since.
+                if let Some(entry) = cache.get(key).await {
+                    break (entry, Origin::Cache);
+                }
+            }
+        };
+
+        let vouched = self.vouch(&entry);
+
+        if !vouched {
+            cache.invalidate(key).await;
+        }
+
+        Ok((entry, origin, Freshness::of(vouched)))
+    }
+
     /// The paths a client knows these by, spelled as a request would spell them.
     ///
     /// `None` if any cannot be (outside the root, or not UTF-8), in which case
@@ -687,37 +747,17 @@ impl Store {
         let (canonical, resolved, named) = self.resolve(&key).await?;
         let mut opened = None;
 
-        let (entry, origin) = if let Some(entry) = self.contents.get(&*canonical).await {
-            (entry, resolved)
-        } else {
-            let cache_key = canonical.to_path_buf();
-            let load_path = cache_key.clone();
+        let content = async {
+            let path = canonical.to_path_buf();
             let root = Arc::clone(&self.root);
             let limit = self.config.max_resident_file_bytes;
-            let generation = self.feed.current();
-            let opened = &mut opened;
+            let (content, file) =
+                tokio::task::spawn_blocking(move || load_content(&root, &path, limit)).await??;
+            opened = file;
 
-            let entry = self
-                .contents
-                .try_get_with(cache_key, async move {
-                    let (content, file) =
-                        tokio::task::spawn_blocking(move || load_content(&root, &load_path, limit))
-                            .await
-                            .map_err(AppError::from)??;
-                    *opened = file;
-
-                    Ok::<_, AppError>(Stamped::new(content, generation))
-                })
-                .await?;
-
-            (entry, Origin::Filesystem)
+            Ok(content)
         };
-
-        let vouched = self.vouch(&entry);
-
-        if !vouched {
-            self.contents.invalidate(&*canonical).await;
-        }
+        let (entry, loaded, current) = self.load(&self.contents, &*canonical, content).await?;
 
         let served = match (&entry.value, opened) {
             (Content::Resident(node), _) => Served::Resident(Arc::clone(node)),
@@ -725,7 +765,7 @@ impl Store {
             (Content::Streamed, None) => Served::Streamed(self.open_file(&canonical).await?),
         };
 
-        Ok((canonical, served, origin, named.and(Freshness::of(vouched))))
+        Ok((canonical, served, resolved.and(loaded), named.and(current)))
     }
 
     /// Request key to canonical path, coalescing concurrent cold lookups so a
@@ -734,80 +774,47 @@ impl Store {
     /// Only successes are cached. Cached names are hints: every later
     /// filesystem access still goes through the opened export root.
     async fn resolve(&self, key: &str) -> Result<(Arc<Path>, Origin, Freshness), AppError> {
-        let (entry, origin) = if let Some(entry) = self.resolved.get(key).await {
-            (entry, Origin::Cache)
-        } else {
+        let resolution = async {
             let base = self.base.clone();
-            let owned = key.to_owned();
-            let resolve_key = owned.clone();
-            let generation = self.feed.current();
+            let key = key.to_owned();
 
-            let entry = self
-                .resolved
-                .try_get_with(owned, async move {
-                    let resolution = tokio::task::spawn_blocking(move || {
-                        let canonical = path::resolve_blocking(&base, &resolve_key)?;
-                        let aliased = !path::spells(&base, &canonical, &resolve_key);
+            tokio::task::spawn_blocking(move || {
+                let canonical = path::resolve_blocking(&base, &key)?;
+                let aliased = !path::spells(&base, &canonical, &key);
 
-                        Ok::<_, AppError>(Resolution {
-                            canonical: Arc::from(canonical),
-                            aliased,
-                        })
-                    })
-                    .await??;
-
-                    Ok::<_, AppError>(Stamped::new(resolution, generation))
+                Ok(Resolution {
+                    canonical: Arc::from(canonical),
+                    aliased,
                 })
-                .await?;
-
-            (entry, Origin::Filesystem)
+            })
+            .await?
         };
+        let (entry, origin, current) = self.load(&self.resolved, key, resolution).await?;
+        let named = Freshness::of(!entry.value.aliased);
 
-        let vouched = self.vouch(&entry);
-
-        if !vouched {
-            self.resolved.invalidate(key).await;
-        }
-
-        let freshness = Freshness::of(vouched && !entry.value.aliased);
-
-        Ok((Arc::clone(&entry.value.canonical), origin, freshness))
+        Ok((
+            Arc::clone(&entry.value.canonical),
+            origin,
+            current.and(named),
+        ))
     }
 
     async fn dir_node(
         &self,
         canonical: &Path,
     ) -> Result<(Arc<DirNode>, Origin, Freshness), AppError> {
-        let (entry, origin) = if let Some(entry) = self.dirs.get(canonical).await {
-            (entry, Origin::Cache)
-        } else {
-            let cache_key = canonical.to_path_buf();
-            let scan_path = cache_key.clone();
+        let node = async {
+            let path = canonical.to_path_buf();
             let root = Arc::clone(&self.root);
-            let generation = self.feed.current();
 
-            let entry = self
-                .dirs
-                .try_get_with(cache_key, async move {
-                    let node = tokio::task::spawn_blocking(move || {
-                        DirNode::scan(&root.open_dir(&scan_path)?)
-                    })
-                    .await??;
-
-                    Ok::<_, AppError>(Stamped::new(Arc::new(node), generation))
-                })
-                .await?;
-
-            (entry, Origin::Filesystem)
+            tokio::task::spawn_blocking(move || {
+                Ok(Arc::new(DirNode::scan(&root.open_dir(&path)?)?))
+            })
+            .await?
         };
+        let (entry, origin, current) = self.load(&self.dirs, canonical, node).await?;
 
-        let vouched = self.vouch(&entry);
-
-        if !vouched {
-            self.dirs.invalidate(canonical).await;
-        }
-
-        Ok((Arc::clone(&entry.value), origin, Freshness::of(vouched)))
+        Ok((Arc::clone(&entry.value), origin, current))
     }
 
     /// The watch is in place, so the feed can start vouching. Whatever was
@@ -864,6 +871,12 @@ impl Store {
             }
         }
 
+        // By ancestor rather than by root, so that a batch of many roots (a
+        // checkout, an unpacked archive) costs each entry its own depth and
+        // not the size of the batch.
+        let roots: HashSet<&Path> = roots.iter().map(PathBuf::as_path).collect();
+        let moved = |path: &Path| path.ancestors().any(|ancestor| roots.contains(ancestor));
+
         // `invalidate_entries_if` would do this same prefix sweep, but
         // opting into it (`support_invalidation_closures`) taxes every single
         // `get()` on every cache tier - measured at 5-13% on the warm path,
@@ -871,29 +884,30 @@ impl Store {
         // off-hot-path event of a directory actually moving. `iter()` needs
         // no such opt-in: same sweep, paid only when a structural event
         // actually happens.
-        for (key, _) in &self.dirs {
-            if roots.iter().any(|root| key.starts_with(root.as_path())) {
-                self.dirs.invalidate(&*key).await;
-            }
-        }
-
-        for (key, _) in &self.contents {
-            if roots.iter().any(|root| key.starts_with(root.as_path())) {
-                self.contents.invalidate(&*key).await;
-            }
-        }
+        drop_if(&self.dirs, |key, _| moved(key)).await;
+        drop_if(&self.contents, |key, _| moved(key)).await;
 
         // A resolution through a symlink ends under the symlink's target, so
         // an event naming the symlink matches none of them, and which symlinks
         // it went through is not kept.
-        for (key, value) in &self.resolved {
-            if value.value.aliased
-                || roots
-                    .iter()
-                    .any(|root| value.value.canonical.starts_with(root))
-            {
-                self.resolved.invalidate(&*key).await;
-            }
+        drop_if(&self.resolved, |_, resolution| {
+            resolution.aliased || moved(&resolution.canonical)
+        })
+        .await;
+    }
+}
+
+/// Drops every entry of `cache` that `gone` picks.
+async fn drop_if<K, V>(
+    cache: &moka::future::Cache<K, Arc<Stamped<V>>, RandomState>,
+    gone: impl Fn(&K, &V) -> bool,
+) where
+    K: Hash + Eq + Send + Sync + 'static,
+    V: Send + Sync + 'static,
+{
+    for (key, entry) in cache {
+        if gone(&key, &entry.value) {
+            cache.invalidate(&*key).await;
         }
     }
 }
@@ -1149,6 +1163,48 @@ mod tests {
             assert!(matches!(served, Served::Streamed(_)));
             assert_eq!(from, origin);
             assert_eq!(walks(), request);
+        }
+    }
+
+    // The sweep matches an entry by its ancestors, so it has to find a root at
+    // any height above it, and must not take a sibling whose name only begins
+    // with a root's.
+    #[tokio::test]
+    async fn a_structural_change_drops_what_is_beneath_it_and_nothing_beside_it() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        for name in ["moved/deep/er", "moved_not", "other"] {
+            std::fs::create_dir_all(temp.path().join(name)).expect("dir");
+            std::fs::write(temp.path().join(name).join("file"), b"x").expect("write");
+        }
+        let store = Store::new(temp.path(), Config::default()).expect("store");
+
+        for name in ["moved/deep/er", "moved_not", "other"] {
+            store.directory_listing(name).await.expect("listing");
+            store
+                .file_content(&format!("{name}/file"))
+                .await
+                .expect("file");
+        }
+
+        let mut roots: Vec<PathBuf> = (0..100)
+            .map(|index| store.base().join(format!("absent_{index}")))
+            .collect();
+        roots.push(store.base().join("moved"));
+        store.invalidate_subtree(&roots).await;
+
+        for (name, kept) in [
+            ("moved/deep/er", false),
+            ("moved_not", true),
+            ("other", true),
+        ] {
+            let directory = store.base().join(name);
+            assert_eq!(store.has_directory(&directory), kept, "{name}");
+            assert_eq!(
+                store.has_content(&directory.join("file")),
+                kept,
+                "{name}/file"
+            );
+            assert_eq!(store.resolved.contains_key(name), kept, "{name} resolved");
         }
     }
 
