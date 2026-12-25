@@ -101,6 +101,13 @@ tower = { version = "0.5.3", features = ["util"] }
 futures = "0.3"
 criterion = { version = "0.8.2", features = ["async_tokio"] }
 
+# Only for the feed's weak memory proof (src/utils/feed.rs).
+[target.'cfg(weak_memory)'.dev-dependencies]
+loom = "0.7.2"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(weak_memory)"] }
+
 [[bench]]
 name = "hot_path"
 harness = false
