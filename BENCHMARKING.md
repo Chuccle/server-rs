@@ -267,6 +267,23 @@ is an 8 GB file with the page cache dropped first; one core where it says so:
 Reads that miss the page cache gain least from `RWF_NOWAIT`, since each still
 takes the trip, and lose nothing measurable by trying first.
 
+Every one of those requests also took a trip to the blocking pool to open its
+file. `RESOLVE_CACHED` opens a file whose path the kernel has cached without
+waiting, so only the others take it. Before and after, musl with mimalloc on
+both sides, on another machine:
+
+| MiB/s | always the pool | `RESOLVE_CACHED` first |
+| --- | --- | --- |
+| warm, consecutive 128 KiB, 4 connections | 3504-3546 | 4492-4614 |
+| warm, consecutive 1 MiB, 4 connections | 5344-5569 | 6149-6274 |
+| warm, random 4 KiB, 1 connection | 54-55 | 99-100 |
+| warm, random 4 KiB, 16 connections | 216-225 | 416-425 |
+| warm, random 64 KiB, 64 connections | 2396-2531 | 3452-3489 |
+| cold, random 4 KiB, 1 connection | 27-28 | 35-39 |
+| cold, random 4 KiB, 16 connections | 98-108 | 130-132 |
+| cold, random 4 KiB, 64 connections | 103-106 | 130-133 |
+| cold, random 128 KiB, 4 connections | 1135-1762 | 1539-1935 |
+
 This is the server's ceiling, not a client's: over a link slower than it, a
 faster server shows up as idle CPU.
 

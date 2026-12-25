@@ -7,6 +7,8 @@
 //! `canonicalize`.
 
 use crate::error::AppError;
+#[cfg(test)]
+use crate::utils::interleave::{Shared, step};
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
@@ -16,16 +18,24 @@ use std::path::{Path, PathBuf};
 pub(crate) struct Root {
     base: PathBuf,
     directory: cap_std::fs::Dir,
-    /// Accesses made through the root, retries included.
+    /// Whether an open whose path is cached never waits; see [`Self::open_now`].
+    #[cfg(target_os = "linux")]
+    local: bool,
+    /// Accesses made through the root, retries included, but not an
+    /// [`Self::open_now`] that opened nothing.
     #[cfg(test)]
     pub(crate) walks: std::sync::atomic::AtomicUsize,
 }
 
 impl Root {
     pub(crate) fn new(base: &Path) -> std::io::Result<Self> {
+        let directory = cap_std::fs::Dir::open_ambient_dir(base, cap_std::ambient_authority())?;
+
         Ok(Self {
             base: base.to_path_buf(),
-            directory: cap_std::fs::Dir::open_ambient_dir(base, cap_std::ambient_authority())?,
+            #[cfg(target_os = "linux")]
+            local: is_local(&directory),
+            directory,
             #[cfg(test)]
             walks: std::sync::atomic::AtomicUsize::new(0),
         })
@@ -59,6 +69,8 @@ impl Root {
         if result.as_ref().is_err_and(|error| {
             error.kind() == std::io::ErrorKind::PermissionDenied && error.raw_os_error().is_none()
         }) {
+            #[cfg(test)]
+            step(Shared::Disk);
             let canonical = std::fs::canonicalize(path)?;
             return self.walk(&canonical, &operation);
         }
@@ -73,6 +85,8 @@ impl Root {
         #[cfg(test)]
         self.walks
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        #[cfg(test)]
+        step(Shared::Disk);
         operation(self.relative(path)?)
     }
 
@@ -84,6 +98,57 @@ impl Root {
         })
     }
 
+    /// Opens a regular file whose path the kernel has cached, without waiting.
+    ///
+    /// `None` says only that this did not open it: [`Self::open`] settles why,
+    /// and everything a caller hears about a failure comes from there. That
+    /// covers a kernel or a sandbox without `openat2` or `RESOLVE_CACHED`.
+    ///
+    /// The path is confined as cap-std confines it. Mounts beneath the root are
+    /// left to [`Self::open`] too, as their filesystems were not checked.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn open_now(&self, path: &Path) -> Option<std::fs::File> {
+        use rustix::fs::{Mode, OFlags, ResolveFlags};
+
+        if !self.local {
+            return None;
+        }
+
+        #[cfg(test)]
+        step(Shared::Disk);
+        let file = rustix::fs::openat2(
+            &self.directory,
+            self.relative(path).ok()?,
+            // Without `NONBLOCK`, a FIFO would hold the caller until something
+            // wrote to it, and a lease until its holder let go.
+            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOCTTY | OFlags::NONBLOCK,
+            Mode::empty(),
+            ResolveFlags::BENEATH
+                | ResolveFlags::NO_MAGICLINKS
+                | ResolveFlags::NO_XDEV
+                | ResolveFlags::CACHED,
+        )
+        .map(std::fs::File::from)
+        .ok()?;
+
+        // `NONBLOCK` means nothing to a regular file, and only to one.
+        if !file.metadata().ok()?.is_file() {
+            return None;
+        }
+
+        #[cfg(test)]
+        self.walks
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Some(file)
+    }
+
+    /// Only Linux can be asked for an open that does not wait.
+    #[cfg(not(target_os = "linux"))]
+    #[allow(clippy::unused_self)]
+    pub(crate) const fn open_now(&self, _path: &Path) -> Option<std::fs::File> {
+        None
+    }
+
     pub(crate) fn open_dir(&self, path: &Path) -> std::io::Result<cap_std::fs::Dir> {
         self.access(path, |relative| self.directory.open_dir(relative))
     }
@@ -91,6 +156,24 @@ impl Root {
     pub(crate) fn metadata(&self, path: &Path) -> std::io::Result<cap_std::fs::Metadata> {
         self.access(path, |relative| self.directory.metadata(relative))
     }
+}
+
+/// Whether `directory` is on a filesystem that opens a cached file from memory.
+/// A network or FUSE one asks its server even then, and one not named here
+/// might.
+#[cfg(target_os = "linux")]
+fn is_local(directory: &cap_std::fs::Dir) -> bool {
+    rustix::fs::fstatfs(directory).is_ok_and(|filesystem| {
+        matches!(
+            filesystem.f_type,
+            libc::EXT4_SUPER_MAGIC
+                | libc::XFS_SUPER_MAGIC
+                | libc::BTRFS_SUPER_MAGIC
+                | libc::F2FS_SUPER_MAGIC
+                | libc::TMPFS_MAGIC
+                | libc::OVERLAYFS_SUPER_MAGIC
+        )
+    })
 }
 
 /// Upper bound on path segments. Bounds the on-stack segment table and stops a
@@ -367,6 +450,235 @@ mod tests {
             )
         };
         assert_eq!(walks(escape), 2);
+    }
+
+    #[cfg(target_os = "linux")]
+    mod open_now {
+        use super::*;
+        use crate::utils::interleave::{self, Thread};
+        use std::collections::BTreeSet;
+        use std::io::Read as _;
+        use std::os::unix::fs::symlink;
+        use std::sync::{Arc, Mutex};
+
+        /// What an open came to: the file's bytes, or why there are none.
+        type Outcome = Result<String, std::io::ErrorKind>;
+
+        fn text(mut file: std::fs::File) -> String {
+            let mut text = String::new();
+            file.read_to_string(&mut text).unwrap();
+            text
+        }
+
+        /// A root holding `dir/file`, and beside it a directory outside the
+        /// root with a `file` of its own.
+        fn tree() -> (tempfile::TempDir, PathBuf, Root) {
+            let temp = tempfile::tempdir().unwrap();
+            let above = std::fs::canonicalize(temp.path()).unwrap();
+            let base = above.join("root");
+            std::fs::create_dir_all(base.join("dir")).unwrap();
+            std::fs::create_dir(above.join("outside")).unwrap();
+            std::fs::write(base.join("dir/file"), "inside").unwrap();
+            std::fs::write(above.join("outside/file"), "outside").unwrap();
+            let root = Root::new(&base).unwrap();
+            (temp, base, root)
+        }
+
+        /// A symlink the kernel can follow without waiting: it will not have to
+        /// write down when the link was last read, as that is in the future.
+        fn link(target: impl AsRef<Path>, link: &Path) {
+            use rustix::fs::{AtFlags, CWD, Timespec, Timestamps, UTIME_OMIT, utimensat};
+
+            symlink(target, link).unwrap();
+            let soon = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
+            let soon = soon.duration_since(std::time::UNIX_EPOCH).unwrap();
+            let times = Timestamps {
+                last_access: Timespec {
+                    tv_sec: soon.as_secs().try_into().unwrap(),
+                    tv_nsec: 0,
+                },
+                last_modification: Timespec {
+                    tv_sec: 0,
+                    tv_nsec: UTIME_OMIT,
+                },
+            };
+            utimensat(CWD, link, &times, AtFlags::SYMLINK_NOFOLLOW).unwrap();
+        }
+
+        #[test]
+        fn a_cached_file_is_opened() {
+            let (_temp, base, root) = tree();
+            link("dir", &base.join("link"));
+
+            for path in ["dir/file", "link/file"] {
+                assert_eq!(
+                    root.open_now(&base.join(path)).map(text).as_deref(),
+                    Some("inside"),
+                    "{path}"
+                );
+            }
+        }
+
+        #[test]
+        fn nothing_outside_the_root_is_opened() {
+            let (_temp, base, root) = tree();
+            let outside = base.with_file_name("outside");
+            link(&outside, &base.join("absolute"));
+            link("../outside", &base.join("relative"));
+            link("../../outside/file", &base.join("dir/file link"));
+            link("/proc/self/root", &base.join("magic"));
+
+            let magic = format!("magic{}/file", outside.display());
+
+            for path in [
+                "../outside/file",
+                "dir/../../outside/file",
+                "absolute/file",
+                "relative/file",
+                "dir/file link",
+                &magic,
+            ] {
+                let path = base.join(path);
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), "outside");
+                assert!(root.open_now(&path).is_none(), "{}", path.display());
+            }
+            assert!(root.open_now(&outside.join("file")).is_none());
+        }
+
+        #[test]
+        fn only_a_regular_file_is_opened() {
+            let (_temp, base, root) = tree();
+            rustix::fs::mkfifoat(
+                rustix::fs::CWD,
+                base.join("fifo"),
+                rustix::fs::Mode::from_raw_mode(0o600),
+            )
+            .unwrap();
+
+            for path in ["fifo", "dir", "missing"] {
+                assert!(root.open_now(&base.join(path)).is_none(), "{path}");
+            }
+        }
+
+        #[test]
+        fn a_filesystem_that_may_wait_is_left_alone() {
+            assert!(!Root::new(Path::new("/proc")).unwrap().local);
+
+            let (_temp, base, mut root) = tree();
+            root.local = false;
+            assert!(root.open_now(&base.join("dir/file")).is_none());
+        }
+
+        /// Makes `openat2` fail with `error` for the rest of this thread, and
+        /// for the threads it starts.
+        fn refuse_openat2(error: i32) {
+            let statement = |code: u32, k: u32, skip: u8| libc::sock_filter {
+                code: code.try_into().unwrap(),
+                jt: 0,
+                jf: skip,
+                k,
+            };
+            let openat2 = libc::SYS_openat2.try_into().unwrap();
+            let error = error.unsigned_abs();
+            // The number of the call is what a filter's input starts with.
+            let mut filter = [
+                statement(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, 0, 0),
+                statement(libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K, openat2, 1),
+                statement(libc::BPF_RET, libc::SECCOMP_RET_ERRNO | error, 0),
+                statement(libc::BPF_RET, libc::SECCOMP_RET_ALLOW, 0),
+            ];
+            let program = libc::sock_fprog {
+                len: filter.len().try_into().unwrap(),
+                filter: filter.as_mut_ptr(),
+            };
+
+            // SAFETY: the program outlives the call, which copies it.
+            let refused = unsafe {
+                libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0
+                    && libc::prctl(
+                        libc::PR_SET_SECCOMP,
+                        libc::SECCOMP_MODE_FILTER,
+                        &raw const program,
+                    ) == 0
+            };
+            assert!(refused, "{}", std::io::Error::last_os_error());
+        }
+
+        // A kernel before 5.6 has no `openat2`, one before 5.12 refuses
+        // `RESOLVE_CACHED`, and some sandboxes deny a call they do not know.
+        #[test]
+        fn without_the_call_the_open_is_left_to_the_other() {
+            for error in [libc::ENOSYS, libc::EINVAL, libc::EPERM] {
+                std::thread::spawn(move || {
+                    let (_temp, base, root) = tree();
+                    let path = base.join("dir/file");
+                    assert!(root.open_now(&path).is_some());
+                    refuse_openat2(error);
+                    assert!(root.open_now(&path).is_none(), "{error}");
+
+                    // cap-std has a way round this one, which it would keep to
+                    // in every other test after `ENOSYS`.
+                    if error == libc::EPERM {
+                        assert_eq!(root.open(&path).map(text).unwrap(), "inside");
+                    }
+                })
+                .join()
+                .unwrap();
+            }
+        }
+
+        // The directory of a file being opened is moved away, replaced by a
+        // link out of the root, and then by a link to where it went. Whichever
+        // of those steps an open falls between, in either way of opening, it
+        // finds the file inside or nothing.
+        #[test]
+        fn no_order_of_a_swap_and_an_open_leads_outside() {
+            let now = Arc::new(Mutex::new(BTreeSet::<Option<String>>::new()));
+            let waited = Arc::new(Mutex::new(BTreeSet::<Outcome>::new()));
+
+            interleave::explore(|| {
+                let (temp, base, root) = tree();
+                link("../outside", &base.join("out"));
+                link(base.join("old"), &base.join("in"));
+                let (seen_now, seen_waiting) = (Arc::clone(&now), Arc::clone(&waited));
+                let path = base.join("dir/file");
+
+                // Always both, so that what the kernel happens to have cached
+                // does not change the steps there are.
+                let open = Box::new(move || {
+                    let opened = root.open_now(&path).map(text);
+                    seen_now.lock().unwrap().insert(opened);
+                    let opened = root.open(&path).map(text).map_err(|error| error.kind());
+                    seen_waiting.lock().unwrap().insert(opened);
+                }) as Thread;
+
+                let swap = Box::new(move || {
+                    for (from, to) in [
+                        ("dir", "old"),
+                        ("out", "dir"),
+                        ("dir", "out"),
+                        ("in", "dir"),
+                    ] {
+                        step(Shared::Disk);
+                        std::fs::rename(base.join(from), base.join(to)).unwrap();
+                    }
+                }) as Thread;
+
+                (vec![open, swap], move || drop(temp))
+            });
+
+            let inside = || "inside".to_owned();
+            assert_eq!(*now.lock().unwrap(), [None, Some(inside())].into());
+            assert_eq!(
+                *waited.lock().unwrap(),
+                [
+                    Ok(inside()),
+                    Err(std::io::ErrorKind::NotFound),
+                    Err(std::io::ErrorKind::PermissionDenied),
+                ]
+                .into()
+            );
+        }
     }
 
     #[test]

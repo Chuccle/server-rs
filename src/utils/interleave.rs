@@ -226,7 +226,7 @@ impl Choice {
     }
 }
 
-type Thread = Box<dyn FnOnce() + Send>;
+pub type Thread = Box<dyn FnOnce() + Send>;
 
 /// Calls `replay` for every order, which returns the threads to run and what
 /// must hold once they have. Returns how many orders there were.

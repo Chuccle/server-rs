@@ -469,7 +469,13 @@ impl Store {
         &self.base
     }
 
+    /// Opens a file to stream. Only an open that might wait takes a trip to the
+    /// blocking pool.
     pub(crate) async fn open_file(&self, canonical: &Path) -> Result<std::fs::File, AppError> {
+        if let Some(file) = self.root.open_now(canonical) {
+            return Ok(file);
+        }
+
         let root = Arc::clone(&self.root);
         let canonical = canonical.to_path_buf();
         Ok(tokio::task::spawn_blocking(move || root.open(&canonical)).await??)
@@ -1688,6 +1694,19 @@ mod tests {
 
         let node = scan(temp.path()).expect("scan");
         (temp, node)
+    }
+
+    // Outside a runtime, where a trip to the blocking pool panics.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_cached_file_is_opened_without_the_blocking_pool() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        std::fs::write(temp.path().join("file"), b"file").expect("write");
+        let store = Store::new(temp.path(), Config::default()).expect("store");
+        let path = store.base().join("file");
+
+        let opened = futures_util::FutureExt::now_or_never(store.open_file(&path));
+        assert!(opened.expect("no wait").is_ok());
     }
 
     #[test]

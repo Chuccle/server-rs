@@ -70,9 +70,10 @@ cap-std = "4.0.3"
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.189"
 
-# Reads from the page cache without waiting; already in the tree via cap-std.
+# Opens and reads what the kernel has cached without waiting; already in the
+# tree via cap-std.
 [target.'cfg(target_os = "linux")'.dependencies]
-rustix = "1.1.4"
+rustix = { version = "1.1.4", features = ["fs"] }
 
 # Lists a directory through the handle opened beneath the export root, where
 # cap-std would rebuild a pathname from it and list that instead.
