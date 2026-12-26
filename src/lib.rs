@@ -204,8 +204,7 @@ pub async fn get_file_handler(
         // Streams the handle opened beneath the export root. Reopening the
         // cached canonical pathname here would reintroduce traversal races.
         utils::cache::Served::Streamed(file) => {
-            utils::http::streamed_response(file, &canonical, request.method(), request.headers())
-                .await?
+            utils::http::streamed_response(file, &canonical, request.method(), request.headers())?
         }
     };
 
@@ -993,7 +992,6 @@ mod tests {
             &http::Method::GET,
             &http::HeaderMap::new(),
         )
-        .await
         .unwrap();
         assert_eq!(response.status(), http::StatusCode::OK);
         assert_eq!(response.headers()[http::header::CONTENT_LENGTH], "6");
@@ -1001,6 +999,60 @@ mod tests {
             response.into_body().collect().await.unwrap().to_bytes(),
             "inside"
         );
+    }
+
+    // Ranges that start, end and split anywhere relative to a chunk come back
+    // whole and in order. The other streaming tests fit in one chunk.
+    #[tokio::test]
+    async fn a_range_longer_than_a_chunk_streams_every_byte_in_order() {
+        const CHUNK: usize = 256 * 1024;
+        let bytes: Vec<u8> = (0..CHUNK * 3 + 7)
+            .map(|i| u8::try_from(i % 251).unwrap())
+            .collect();
+        let (root, app) = conditional_file_app(0);
+        fs::write(root.path().join("file #%.txt"), &bytes).unwrap();
+
+        for (first, last) in [
+            (0, bytes.len() - 1),
+            (0, CHUNK - 1),
+            (0, CHUNK),
+            (1, CHUNK * 2),
+            (CHUNK - 1, CHUNK),
+            (CHUNK * 3, bytes.len() - 1),
+        ] {
+            let range = (http::header::RANGE, format!("bytes={first}-{last}"));
+            let response = file_response(&app, http::Method::GET, &[range]).await;
+            assert_eq!(response.status(), http::StatusCode::PARTIAL_CONTENT);
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            assert!(body == bytes[first..=last], "{first}-{last}");
+        }
+    }
+
+    // The length is promised in the headers, so a file cut short after them
+    // has to break the body off. Ending it cleanly would pass for all of it.
+    #[tokio::test]
+    async fn a_file_cut_short_while_it_streams_fails_the_body() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("file.bin");
+        fs::write(&path, vec![1; 1024 * 1024]).unwrap();
+
+        let mut body = utils::http::streamed_response(
+            File::open(&path).unwrap(),
+            &path,
+            &http::Method::GET,
+            &http::HeaderMap::new(),
+        )
+        .unwrap()
+        .into_body();
+
+        assert!(body.frame().await.unwrap().is_ok());
+        File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(300 * 1024)
+            .unwrap();
+        assert!(body.collect().await.is_err());
     }
 
     mod startup {
