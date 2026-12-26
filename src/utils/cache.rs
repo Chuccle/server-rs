@@ -1106,15 +1106,19 @@ pub async fn handle_fs_events(events: impl IntoIterator<Item = &notify::Event>, 
     // it exists now, after the batch: a rename reports both of its paths, and
     // only this tells the old one from the new.
     let exists = tokio::task::spawn_blocking(move || {
-        structural
-            .iter()
-            .map(|path| path.symlink_metadata().is_ok())
-            .collect::<Vec<_>>()
+        (!content_changes.iter().any(|path| has_other_links(path))).then(|| {
+            structural
+                .iter()
+                .map(|path| path.symlink_metadata().is_ok())
+                .collect::<Vec<_>>()
+        })
     })
     .await;
 
-    let Ok(exists) = exists else {
-        store.feed.publish_reset(generation);
+    // A file changed through one hard link changed under names the watcher
+    // does not give, so any of them may be cached.
+    let Ok(Some(exists)) = exists else {
+        store.reset(generation);
         return;
     };
 
@@ -1130,6 +1134,22 @@ pub async fn handle_fs_events(events: impl IntoIterator<Item = &notify::Event>, 
         .collect();
 
     store.feed.publish(generation, changes);
+}
+
+#[cfg(unix)]
+fn has_other_links(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+
+    // A directory's links are its own and its children's `..`.
+    path.symlink_metadata()
+        .is_ok_and(|metadata| !metadata.is_dir() && metadata.nlink() > 1)
+}
+
+/// The standard library does not give a file's link count on Windows, where
+/// the feed is off and clients expire answers on a timer.
+#[cfg(not(unix))]
+const fn has_other_links(_: &Path) -> bool {
+    false
 }
 
 #[cfg(test)]

@@ -4126,6 +4126,37 @@ mod tests {
             .expect("every name should be reported, and no other");
         }
 
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn a_write_through_one_hard_link_reaches_the_others() {
+            let (temp, state) = live(utils::cache::Config::default());
+            let epoch = state.store.feed().epoch();
+            let link = "other_test_dir/link";
+            fs::hard_link(
+                temp.path().join("test_dir/file_in_dir.txt"),
+                temp.path().join(link),
+            )
+            .unwrap();
+            state.store.file_content(link).await.unwrap();
+            state
+                .store
+                .directory_listing("other_test_dir")
+                .await
+                .unwrap();
+
+            fs::write(temp.path().join("test_dir/file_in_dir.txt"), b"new").unwrap();
+            let events = [modified(&state, "test_dir/file_in_dir.txt")];
+            utils::cache::handle_fs_events(&events, &state.store).await;
+
+            assert!(!state.store.has_content(&canonical(&state, link)));
+            assert!(
+                !state
+                    .store
+                    .has_directory(&canonical(&state, "other_test_dir"))
+            );
+            assert!(poll(&state, epoch, 0).await.reset);
+        }
+
         // Warm every cache, then send the error through the server's own loop.
         // The feed failing says nothing about stale bytes still being served.
         #[tokio::test]
