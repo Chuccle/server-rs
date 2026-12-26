@@ -28,8 +28,24 @@
 //! change the watcher reported up to `G`. That holds because the cache tier
 //! bumps [`Feed::begin`] before it invalidates anything and publishes after,
 //! and refuses to vouch for a load that a bump overtook - see
-//! [`crate::utils::cache::Stamped`]. Changes the watcher has not reported yet
+//! [`Feed::vouch`]. Changes the watcher has not reported yet
 //! (it debounces for two seconds) are not covered by anything.
+//!
+//! # What orders it
+//!
+//! One task, the watcher's, begins generations and publishes them, one at a
+//! time and in order. Everything a request is promised rests on three edges:
+//!
+//! - A load that notes generation `G` reads the disk as `G` found it, or
+//!   newer: [`Feed::current`] acquires what [`Feed::begin`] releases.
+//! - An entry vouched for is seen by the invalidations of every later
+//!   generation: [`Feed::begin`] acquires what [`Feed::vouch`] releases.
+//! - A client told of `G` asks after everything `G` dropped is gone: a poll
+//!   takes `published`'s lock, or acquires `live`, after the watcher's task
+//!   has let go of it.
+//!
+//! None compares two different atomics, so none needs `SeqCst`. The counter
+//! only goes up and is 64 bits wide, so an equal value is the same generation.
 //!
 //! [`Config::feed_hold`]: crate::utils::cache::Config::feed_hold
 
@@ -46,6 +62,22 @@ pub enum Kind {
     Removed,
 }
 
+/// The generation a load began at, and whether what it read has been vouched
+/// for since; see [`Feed::vouch`].
+pub struct Stamp {
+    pub generation: u64,
+    vouched: AtomicBool,
+}
+
+impl From<u64> for Stamp {
+    fn from(generation: u64) -> Self {
+        Self {
+            generation,
+            vouched: AtomicBool::new(false),
+        }
+    }
+}
+
 /// One path the watcher reported, under the generation that reported it.
 struct Change {
     generation: u64,
@@ -55,6 +87,8 @@ struct Change {
 
 /// The retained history. Everything behind one lock: it is touched once per
 /// watcher batch and once per answered poll, never on the request hot path.
+/// [`Feed::published`] moves on under it too, so that a poll finds every
+/// change up to the generation it answers with, and none after.
 struct History {
     changes: VecDeque<Change>,
     /// The newest generation that has lost a change to the retention bound,
@@ -137,27 +171,50 @@ impl Feed {
     /// Open a generation. Called before the batch's invalidations run, so that
     /// a load started before this point is seen to have been overtaken.
     pub fn begin(&self) -> u64 {
-        self.begun.fetch_add(1, Ordering::SeqCst) + 1
+        self.begun.fetch_add(1, Ordering::AcqRel) + 1
     }
 
     /// The generation a load starting now is stamped with.
     #[inline]
     pub fn current(&self) -> u64 {
-        self.begun.load(Ordering::SeqCst)
+        self.begun.load(Ordering::Acquire)
     }
 
-    /// Whether nothing has begun since `generation`.
+    /// Whether an entry already in the cache may be handed out as current.
     ///
-    /// A read-modify-write rather than a load, deliberately. The caller has
-    /// just inserted an entry stamped `generation` and is about to vouch for
-    /// it; the argument that a later bump's invalidation will see that insert
-    /// needs this read ordered before the bump in the counter's modification
-    /// order, so that the bump reads from it and synchronises with it. Two
-    /// plain atomic accesses on different sides of a `SeqCst` load give no
-    /// such happens-before edge; a read-modify-write on the same counter does.
+    /// If no generation began since its load did, any that begins later
+    /// invalidates after it begins - so after this check, and after the insert
+    /// before it - and will remove the entry if it changed. Once vouched, an
+    /// entry stays vouched: that no generation had begun is a fact about the
+    /// entry, not about who asks or when, so the flag that records it orders
+    /// nothing.
+    ///
+    /// The counter is exchanged for itself rather than loaded. A load can miss
+    /// a bump that in turn misses the insert, and the stale entry stays. Two
+    /// writes to one counter come one after the other: a bump after this one
+    /// reads what it wrote and so sees the insert, and one before it makes the
+    /// exchange fail.
     #[inline]
-    pub fn unchanged_since(&self, generation: u64) -> bool {
-        self.begun.fetch_add(0, Ordering::SeqCst) == generation
+    pub fn vouch(&self, stamp: &Stamp) -> bool {
+        if stamp.vouched.load(Ordering::Relaxed) {
+            return true;
+        }
+
+        let current = self
+            .begun
+            .compare_exchange(
+                stamp.generation,
+                stamp.generation,
+                Ordering::Release,
+                Ordering::Relaxed,
+            )
+            .is_ok();
+
+        if current {
+            stamp.vouched.store(true, Ordering::Relaxed);
+        }
+
+        current
     }
 
     /// Record what a generation changed, then wake whoever is waiting on it.
@@ -178,8 +235,8 @@ impl Feed {
             }
         }
 
-        drop(history);
         self.published.send_replace(generation);
+        drop(history);
     }
 
     /// Publish a generation that tells every client to start over.
@@ -187,9 +244,8 @@ impl Feed {
         let mut history = self.lock();
         history.changes.clear();
         history.floor = generation;
-        drop(history);
-
         self.published.send_replace(generation);
+        drop(history);
     }
 
     /// Answer a poll from a client at `(epoch, since)`, holding it while there
@@ -215,8 +271,8 @@ impl Feed {
     }
 
     fn collect(&self, epoch: u64, since: u64) -> Batch {
-        let generation = *self.published.borrow();
         let history = self.lock();
+        let generation = *self.published.borrow();
 
         if epoch != self.epoch || since > generation || since < history.floor {
             drop(history);
@@ -233,10 +289,6 @@ impl Feed {
         for change in history.changes.iter().rev() {
             if change.generation <= since {
                 break;
-            }
-
-            if change.generation > generation {
-                continue;
             }
 
             newest
