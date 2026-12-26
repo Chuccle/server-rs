@@ -4,7 +4,7 @@
 //!
 //! # Contract
 //!
-//! Every debounced batch of watcher events is one *generation*. A client asks
+//! Every batch of watcher events is one *generation*. A client asks
 //! `GET /get_changes?epoch=E&since=G` and gets back, as a `ChangeBatch`, every
 //! path that changed after generation `G`, the generation that brings it up
 //! to date, and this process's epoch. When it is already up to date the
@@ -29,7 +29,10 @@
 //! bumps [`Feed::begin`] before it invalidates anything and publishes after,
 //! and refuses to vouch for a load that a bump overtook - see
 //! [`Feed::vouch`]. Changes the watcher has not reported yet
-//! (it debounces for two seconds) are not covered by anything.
+//! (it gathers them for two seconds) are not covered by anything.
+//! Some it never reports: a write through a memory mapping, and on a network
+//! mount one made by another machine. An answer from before one is kept until
+//! it expires.
 //!
 //! # What orders it
 //!

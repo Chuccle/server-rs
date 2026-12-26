@@ -1031,7 +1031,7 @@ fn load_content(
     ))
 }
 
-/// Translate a debounced batch of filesystem events into cache invalidations,
+/// Translate a batch of filesystem events into cache invalidations,
 /// and publish the batch to the change feed as one generation.
 ///
 /// Events are split by what they actually invalidate. Content changes are the
@@ -1042,9 +1042,9 @@ fn load_content(
 /// the last, which is the order [`Stamped`] depends on: a load that began
 /// before the batch is seen to have been overtaken, and a client that sees the
 /// batch can trust anything it reads afterwards to reflect it.
-pub async fn handle_fs_events(events: &[notify_debouncer_full::DebouncedEvent], store: &Store) {
-    use notify_debouncer_full::notify::EventKind;
-    use notify_debouncer_full::notify::event::ModifyKind;
+pub async fn handle_fs_events(events: impl IntoIterator<Item = &notify::Event>, store: &Store) {
+    use notify::EventKind;
+    use notify::event::ModifyKind;
 
     let mut content_changes: HashSet<PathBuf> = HashSet::new();
     let mut structural: HashSet<PathBuf> = HashSet::new();
@@ -1136,8 +1136,7 @@ pub async fn handle_fs_events(events: &[notify_debouncer_full::DebouncedEvent], 
 mod tests {
     use super::*;
     use interleave::{Shared, step};
-    use notify_debouncer_full::DebouncedEvent;
-    use notify_debouncer_full::notify::event::{Event, EventKind, Flag, ModifyKind, RenameMode};
+    use notify::event::{Event, EventKind, Flag, ModifyKind, RenameMode};
     use std::sync::atomic::AtomicU64;
     use std::sync::atomic::Ordering;
 
@@ -1255,7 +1254,7 @@ mod tests {
             threads.push(Box::new(move || {
                 let (store, disk, runtime) = watcher;
                 let event = report(&store.base.join("dir/file"));
-                let events = [DebouncedEvent::new(event, std::time::Instant::now())];
+                let events = [event];
 
                 for _ in 0..changes {
                     step(Shared::Disk);
@@ -1454,7 +1453,7 @@ mod tests {
                 disk.fetch_add(1, Ordering::SeqCst);
                 let event = Event::new(EventKind::Modify(ModifyKind::Any))
                     .add_path(store.base.join("file"));
-                let events = [DebouncedEvent::new(event, std::time::Instant::now())];
+                let events = [event];
                 let _entered = handle.enter();
                 interleave::block_on(handle_fs_events(&events, &store));
 
