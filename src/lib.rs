@@ -328,15 +328,21 @@ fn check_base_path(path: &std::path::Path) -> std::io::Result<()> {
     )))
 }
 
+/// How long changes are gathered before they are published together, counted
+/// from the first of them.
+const BATCH_WINDOW: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// Watches the served root recursively, feeding file-system events to the cache and the
 /// change feed.
 ///
 /// The watch is on the store's canonical root: `notify` builds event paths by joining
 /// the watched root with the on-disk name, so watching the canonical form is
-/// what makes event paths line up with the cache keys they invalidate.
+/// what makes event paths line up with the cache keys they invalidate. Symlinks
+/// are not followed for the same reason: a directory reached through one as
+/// well would be reported under only one of its names.
 ///
-/// The feed goes live only once the watch is in place, and stops for good on
-/// the first error the watcher reports: an error means events may have been
+/// The feed goes live only once the watch is in place, and stops at the first
+/// error the watcher reports, until it is tried again: an error means events may have been
 /// lost (a directory it could not add a watch for, say), and a feed that might
 /// be missing changes must not tell clients there were none.
 ///
@@ -345,67 +351,129 @@ fn check_base_path(path: &std::path::Path) -> std::io::Result<()> {
 /// the feed would go on vouching for a tree nobody is watching.
 pub fn start_fs_watcher(state: std::sync::Arc<AppState>) {
     tokio::spawn(async move {
-        let path = state.store.base();
-        let (tx, rx) = tokio::sync::mpsc::channel(1024);
+        loop {
+            let ended = watch(&state).await;
+            log::error!("The watch ended; the change feed is off: {ended:?}");
+            state.store.fail();
 
-        let watching = notify_debouncer_full::new_debouncer(
-            tokio::time::Duration::from_secs(2),
-            None,
-            move |res| {
-                if let Err(e) = tx.blocking_send(res) {
-                    log::error!("watch send error: {e:?}");
-                }
-            },
-        )
-        .and_then(|mut debouncer| {
-            debouncer
-                .watch(
-                    path,
-                    notify_debouncer_full::notify::RecursiveMode::Recursive,
-                )
-                .map(|()| debouncer)
-        });
-
-        // Held for the life of the loop: dropping the debouncer stops the watch.
-        let _debouncer = match watching {
-            Ok(debouncer) => debouncer,
-            Err(e) => {
-                log::error!(
-                    "Failed to watch {}; the change feed stays off: {e:?}",
-                    path.display()
-                );
-                return;
-            }
-        };
-
-        if cfg!(windows) {
-            log::warn!("The change feed is not supported on Windows and stays off");
-        } else {
-            state.store.go_live();
+            let retry = tokio::time::Instant::now() + REWATCH_INTERVAL;
+            tokio::time::sleep_until(retry).await;
         }
-
-        receive_fs_events(rx, &state).await;
     });
 }
 
-// Split out so a test can send an error through the loop the server runs:
-// calling Feed::fail directly would leave the caches it clears untested.
-async fn receive_fs_events(
-    mut rx: tokio::sync::mpsc::Receiver<notify_debouncer_full::DebounceEventResult>,
-    state: &AppState,
-) {
-    while let Some(res) = rx.recv().await {
-        match res {
-            Ok(events) => utils::cache::handle_fs_events(&events, &state.store).await,
-            Err(errors) => {
-                for e in errors {
-                    log::error!("watch receive error; the change feed stops: {e:?}");
-                }
+/// How often the watcher goes over the tree again for a directory it is not
+/// watching, a filesystem mounted since, say, and how long after a failed watch
+/// the next is tried.
+const REWATCH_INTERVAL: std::time::Duration = std::time::Duration::from_mins(1);
 
-                state.store.fail();
-            }
-        }
+/// Runs the watch until it fails.
+async fn watch(state: &AppState) -> notify::Result<()> {
+    use notify::Watcher as _;
+
+    // Unbounded, because the watcher's thread must never wait for the loop
+    // below: the loop waits for that thread in `with_watcher`.
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+
+    let watcher = notify::RecommendedWatcher::new(
+        move |event| {
+            // Fails only once the loop has ended, taking the watcher with it.
+            let _ = tx.send(event);
+        },
+        notify::Config::default()
+            .with_follow_symlinks(false)
+            .with_event_kinds(notify::EventKindMask::CORE),
+    )?;
+    let root = state.store.base().to_path_buf();
+    let watcher = with_watcher(watcher, move |watcher| {
+        watcher.watch(&root, notify::RecursiveMode::Recursive)
+    })
+    .await?;
+
+    if cfg!(windows) {
+        log::warn!("The change feed is not supported on Windows and stays off");
+    } else {
+        state.store.go_live();
     }
+
+    receive_fs_events(watcher, rx, state).await
+}
+
+/// Publishes what the watcher reports, a [`BATCH_WINDOW`] at a time. The events
+/// are taken as they come, none merged or dropped but exact repeats: a name
+/// that came and went within a window may still have been cached.
+///
+/// Holds `watcher` for the life of the loop, since dropping it stops the watch.
+async fn receive_fs_events<W: notify::Watcher + Send + 'static>(
+    mut watcher: W,
+    mut rx: tokio::sync::mpsc::UnboundedReceiver<notify::Result<notify::Event>>,
+    state: &AppState,
+) -> notify::Result<()> {
+    let root = state.store.base();
+    let mut rewatch = tokio::time::Instant::now() + REWATCH_INTERVAL;
+
+    loop {
+        let first = tokio::select! {
+            event = rx.recv() => match event {
+                Some(event) => event,
+                None => return Ok(()),
+            },
+            () = tokio::time::sleep_until(rewatch) => {
+                let root = root.to_path_buf();
+                watcher = with_watcher(watcher, move |watcher| {
+                    watcher.watch(&root, notify::RecursiveMode::Recursive)
+                })
+                .await?;
+                rewatch = tokio::time::Instant::now() + REWATCH_INTERVAL;
+                continue;
+            }
+        };
+        let mut window = std::pin::pin!(tokio::time::sleep(BATCH_WINDOW));
+        let mut events = std::collections::HashSet::new();
+        let mut next = Some(first);
+
+        while let Some(event) = next {
+            events.insert(event?);
+
+            // The window first, so that events that never pause cannot hold
+            // the batch open.
+            next = tokio::select! {
+                biased;
+                () = &mut window => None,
+                event = rx.recv() => event,
+            };
+        }
+
+        let lost = events.iter().any(notify::Event::need_rescan);
+        let root = root.to_path_buf();
+        watcher = with_watcher(watcher, move |watcher| {
+            if lost {
+                // Any directory may have come or moved unseen.
+                watcher.unwatch(&root)?;
+                watcher.watch(&root, notify::RecursiveMode::Recursive)
+            } else {
+                // Every directory named in an event already received has to be
+                // watched before the batch is published, so that the batch
+                // covers what was put in one before its watch. The watcher's
+                // thread adds those watches before it answers anything.
+                watcher.watched_paths().map(drop)
+            }
+        })
+        .await?;
+
+        utils::cache::handle_fs_events(&events, &state.store).await;
+    }
+}
+
+/// Has `watcher` do `work`, off the async workers: it walks the tree, or waits
+/// for the watcher's thread.
+async fn with_watcher<W: notify::Watcher + Send + 'static>(
+    mut watcher: W,
+    work: impl FnOnce(&mut W) -> notify::Result<()> + Send + 'static,
+) -> notify::Result<W> {
+    tokio::task::spawn_blocking(move || work(&mut watcher).map(|()| watcher))
+        .await
+        .unwrap_or_else(|e| Err(notify::Error::generic(&e.to_string())))
 }
 
 #[cfg(feature = "stats")]
@@ -3263,30 +3331,27 @@ mod tests {
 
     /// `handle_fs_events` is a pure function of `(events, store)`: everything
     /// upstream of it - the OS's inotify/FSEvents/ReadDirectoryChangesW backend,
-    /// `notify`'s debouncing - is inherently timing-dependent and outside this
+    /// `notify`'s reading of it - is inherently timing-dependent and outside this
     /// crate. Testing invalidation *through* a real watcher means asserting on
     /// wall-clock behaviour of a background thread, which is exactly the kind
     /// of test that passes locally and flakes in CI.
     ///
-    /// So these construct `DebouncedEvent`s directly and call the handler
+    /// So these construct `Event`s directly and call the handler
     /// in-process. No sleeping, no polling, no background thread, no thread
     /// pool sized to the number of watchers under test - each case is a
     /// function call and an assertion, and either it invalidates the right
     /// thing or it does not.
     mod file_watcher {
         use super::*;
-        use notify_debouncer_full::DebouncedEvent;
-        use notify_debouncer_full::notify::event::{
+        use notify::event::{
             CreateKind, DataChange, Flag, MetadataKind, ModifyKind, RemoveKind, RenameMode,
         };
-        use notify_debouncer_full::notify::{Event, EventKind};
+        use notify::{Event, EventKind};
 
-        fn event(kind: EventKind, paths: &[&std::path::Path]) -> DebouncedEvent {
-            let event = paths.iter().fold(Event::new(kind), |event, path| {
+        fn event(kind: EventKind, paths: &[&std::path::Path]) -> Event {
+            paths.iter().fold(Event::new(kind), |event, path| {
                 event.add_path(path.to_path_buf())
-            });
-
-            DebouncedEvent::new(event, std::time::Instant::now())
+            })
         }
 
         /// A directory whose listing is primed in the cache, ready to assert
@@ -3519,7 +3584,7 @@ mod tests {
             // since after a rescan every path is suspect, not just this one.
             let unrelated = state.store.base().join("after_rescan.txt");
             let events = [
-                DebouncedEvent::new(rescan, std::time::Instant::now()),
+                rescan,
                 event(EventKind::Create(CreateKind::File), &[&unrelated]),
             ];
 
@@ -3595,7 +3660,7 @@ mod tests {
 
             let touched = state.store.base().join("test_file.txt");
             let events = [event(
-                EventKind::Access(notify_debouncer_full::notify::event::AccessKind::Read),
+                EventKind::Access(notify::event::AccessKind::Read),
                 &[&touched],
             )];
 
@@ -3617,11 +3682,8 @@ mod tests {
     mod change_feed {
         use super::*;
         use generated::blorg_meta_flat::ChangeBatch;
-        use notify_debouncer_full::DebouncedEvent;
-        use notify_debouncer_full::notify::event::{
-            CreateKind, DataChange, Flag, ModifyKind, RemoveKind, RenameMode,
-        };
-        use notify_debouncer_full::notify::{Event, EventKind};
+        use notify::event::{CreateKind, DataChange, Flag, ModifyKind, RemoveKind, RenameMode};
+        use notify::{Event, EventKind};
 
         #[derive(Debug, PartialEq, Eq)]
         struct Batch {
@@ -3633,22 +3695,20 @@ mod tests {
             removed: Vec<String>,
         }
 
-        fn event(kind: EventKind, paths: &[&std::path::Path]) -> DebouncedEvent {
-            let event = paths.iter().fold(Event::new(kind), |event, path| {
+        fn event(kind: EventKind, paths: &[&std::path::Path]) -> Event {
+            paths.iter().fold(Event::new(kind), |event, path| {
                 event.add_path(path.to_path_buf())
-            });
-
-            DebouncedEvent::new(event, std::time::Instant::now())
+            })
         }
 
-        fn modified(state: &AppState, relative: &str) -> DebouncedEvent {
+        fn modified(state: &AppState, relative: &str) -> Event {
             event(
                 EventKind::Modify(ModifyKind::Data(DataChange::Content)),
                 &[&canonical(state, relative)],
             )
         }
 
-        fn created(state: &AppState, relative: &str) -> DebouncedEvent {
+        fn created(state: &AppState, relative: &str) -> Event {
             fs::create_dir(canonical(state, relative)).unwrap();
 
             event(
@@ -3657,7 +3717,7 @@ mod tests {
             )
         }
 
-        fn renamed(state: &AppState, from: &str, to: &str) -> DebouncedEvent {
+        fn renamed(state: &AppState, from: &str, to: &str) -> Event {
             fs::rename(canonical(state, from), canonical(state, to)).unwrap();
 
             event(
@@ -3666,7 +3726,7 @@ mod tests {
             )
         }
 
-        fn removed(state: &AppState, relative: &str) -> DebouncedEvent {
+        fn removed(state: &AppState, relative: &str) -> Event {
             fs::remove_file(canonical(state, relative)).unwrap();
 
             event(
@@ -3922,15 +3982,193 @@ mod tests {
             let epoch = state.store.feed().epoch();
 
             let rescan = Event::new(EventKind::Other).set_flag(Flag::Rescan);
-            let events = vec![DebouncedEvent::new(rescan, std::time::Instant::now())];
-            let (tx, rx) = tokio::sync::mpsc::channel(1);
-            tx.send(Ok(events)).await.unwrap();
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            tx.send(Ok(rescan)).unwrap();
             drop(tx);
-            receive_fs_events(rx, &state).await;
+            receive_fs_events(notify::NullWatcher, rx, &state)
+                .await
+                .unwrap();
 
             let batch = poll(&state, epoch, 0).await;
             assert!(batch.reset);
             assert_eq!(batch.generation, 1);
+        }
+
+        /// What the loop asked of the watcher, and the generation begun by then.
+        struct Asked(
+            Arc<AppState>,
+            Arc<std::sync::Mutex<Vec<(&'static str, u64)>>>,
+        );
+
+        impl Asked {
+            fn ask(&self, what: &'static str) {
+                let generation = self.0.store.feed().current();
+                self.1.lock().unwrap().push((what, generation));
+            }
+        }
+
+        impl notify::Watcher for Asked {
+            fn new<F: notify::EventHandler>(_: F, _: notify::Config) -> notify::Result<Self> {
+                unreachable!()
+            }
+
+            fn watch(
+                &mut self,
+                path: &std::path::Path,
+                mode: notify::RecursiveMode,
+            ) -> notify::Result<()> {
+                assert_eq!(path, self.0.store.base());
+                assert_eq!(mode, notify::RecursiveMode::Recursive);
+                self.ask("watch");
+                Ok(())
+            }
+
+            fn unwatch(&mut self, path: &std::path::Path) -> notify::Result<()> {
+                assert_eq!(path, self.0.store.base());
+                self.ask("unwatch");
+                Ok(())
+            }
+
+            fn watched_paths(&self) -> notify::Result<Vec<notify::WatchedPath>> {
+                self.ask("watched_paths");
+                Ok(Vec::new())
+            }
+
+            fn kind() -> notify::WatcherKind {
+                notify::WatcherKind::NullWatcher
+            }
+        }
+
+        // A directory that came while events were lost has no watch, and one
+        // just created may not have one yet. What is put in either before it
+        // is watched has to be covered by the generation that follows.
+        #[tokio::test]
+        async fn a_generation_begins_only_once_its_directories_are_watched() {
+            for (kind, asked) in [
+                (
+                    EventKind::Create(CreateKind::Folder),
+                    vec![("watched_paths", 0)],
+                ),
+                (EventKind::Other, vec![("unwatch", 0), ("watch", 0)]),
+            ] {
+                let (_temp, state) = live(utils::cache::Config::default());
+                let mut reported = event(kind, &[&state.store.base().join("new")]);
+                if kind == EventKind::Other {
+                    reported = reported.set_flag(Flag::Rescan);
+                }
+                let calls = Arc::default();
+                let watcher = Asked(state.clone(), Arc::clone(&calls));
+
+                let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+                tx.send(Ok(reported)).unwrap();
+                drop(tx);
+                receive_fs_events(watcher, rx, &state).await.unwrap();
+
+                assert_eq!(*calls.lock().unwrap(), asked);
+                assert_eq!(state.store.feed().current(), 1);
+            }
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_file_that_never_stops_changing_is_reported() {
+            let (_temp, state) = live(utils::cache::Config::default());
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+
+            let writes = async {
+                for _ in 0..30 {
+                    tx.send(Ok(modified(&state, "test_dir/file_in_dir.txt")))
+                        .unwrap();
+                    tokio::time::sleep(BATCH_WINDOW / 10).await;
+                }
+            };
+
+            tokio::select! {
+                _ = receive_fs_events(notify::NullWatcher, rx, &state) => unreachable!(),
+                () = writes => {}
+            }
+
+            assert!(state.store.feed().current() >= 2);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn directories_it_missed_are_watched_in_the_end() {
+            let (_temp, state) = live(utils::cache::Config::default());
+            let calls = Arc::default();
+            let watcher = Asked(state.clone(), Arc::clone(&calls));
+            let (_tx, rx) = tokio::sync::mpsc::unbounded_channel();
+
+            let _ = tokio::time::timeout(
+                REWATCH_INTERVAL * 5 / 2,
+                receive_fs_events(watcher, rx, &state),
+            )
+            .await;
+
+            assert_eq!(*calls.lock().unwrap(), [("watch", 0), ("watch", 0)]);
+        }
+
+        // The root is not there, say, until someone puts that right.
+        #[cfg(not(windows))]
+        #[tokio::test(start_paused = true)]
+        async fn a_failed_watch_is_tried_again() {
+            let temp = tempfile::tempdir().unwrap();
+            let state = setup_test_env(temp.path());
+            let (root, away) = (state.store.base(), temp.path().with_extension("away"));
+            fs::rename(root, &away).unwrap();
+
+            start_fs_watcher(state.clone());
+            tokio::time::sleep(REWATCH_INTERVAL / 2).await;
+            assert!(!state.store.feed().is_live());
+
+            fs::rename(&away, root).unwrap();
+            tokio::time::sleep(REWATCH_INTERVAL).await;
+            assert!(state.store.feed().is_live());
+        }
+
+        // Through the real watcher, because what is under test is that nothing
+        // between the kernel and the feed merges or renames what it reports.
+        #[cfg(target_os = "linux")]
+        #[tokio::test]
+        async fn every_name_that_changed_is_reported() {
+            let temp = tempfile::tempdir().unwrap();
+            let state = setup_test_env(temp.path());
+            for link in 0..12 {
+                std::os::unix::fs::symlink("test_dir", temp.path().join(format!("link{link}")))
+                    .unwrap();
+            }
+
+            start_fs_watcher(state.clone());
+
+            tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                while !state.store.feed().is_live() {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+
+                let epoch = state.store.feed().epoch();
+                let since = poll(&state, epoch, 0).await.generation;
+
+                // A name that is gone before anything can be reported.
+                fs::write(temp.path().join("test_dir/partial"), b"new").unwrap();
+                fs::rename(
+                    temp.path().join("test_dir/partial"),
+                    temp.path().join("other_test_dir/whole"),
+                )
+                .unwrap();
+                // A directory with other names that lead to it.
+                fs::write(temp.path().join("test_dir/file_in_dir.txt"), b"new").unwrap();
+
+                loop {
+                    let batch = poll(&state, epoch, since).await;
+                    if batch.removed == ["test_dir/partial"]
+                        && batch.created == ["other_test_dir/whole"]
+                        && batch.modified == ["test_dir/file_in_dir.txt"]
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .expect("every name should be reported, and no other");
         }
 
         // Warm every cache, then send the error through the server's own loop.
@@ -3959,14 +4197,15 @@ mod tests {
             fs::write(temp.path().join("test_dir/file_in_dir.txt"), b"replacement").unwrap();
             fs::write(temp.path().join("test_dir/new.txt"), b"new").unwrap();
 
-            let (tx, rx) = tokio::sync::mpsc::channel(1);
-            tx.send(Err(vec![notify_debouncer_full::notify::Error::generic(
-                "lost events",
-            )]))
-            .await
-            .unwrap();
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            tx.send(Err(notify::Error::generic("lost events"))).unwrap();
             drop(tx);
-            receive_fs_events(rx, &state).await;
+            assert!(
+                receive_fs_events(notify::NullWatcher, rx, &state)
+                    .await
+                    .is_err()
+            );
+            state.store.fail();
 
             let response = get(&state, file_uri).await;
             assert_eq!(response.status(), http::StatusCode::OK);
