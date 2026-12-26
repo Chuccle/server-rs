@@ -25,18 +25,25 @@
 //! # What a client may conclude
 //!
 //! Only that an answer read after it applied generation `G` reflects every
-//! change the watcher reported up to `G`. That holds because the cache tier
-//! bumps [`Feed::begin`] before it invalidates anything and publishes after,
-//! and refuses to vouch for a load that a bump overtook - see
-//! [`crate::utils::cache::Stamped`]. Changes the watcher has not reported yet
+//! change the watcher reported up to `G`. That holds because a generation
+//! begins before its invalidations run and is published after, and a load is
+//! cached only if none began while it ran - see [`Feed::admit`].
+//! Changes the watcher has not reported yet
 //! (it debounces for two seconds) are not covered by anything.
+//!
+//! # What orders it
+//!
+//! One lock holds all of the feed's state, so whatever happens to it happens
+//! in one order that every thread agrees on. An entry goes into the cache under
+//! that lock, so it is there before a generation begins, and is swept, or the
+//! generation had begun, and it does not go in.
 //!
 //! [`Config::feed_hold`]: crate::utils::cache::Config::feed_hold
 
 use crate::generated::blorg_meta_flat as fb;
 use bytes::Bytes;
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use tokio::sync::watch;
 
 /// What happened to a path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,9 +60,17 @@ struct Change {
     path: Box<str>,
 }
 
-/// The retained history. Everything behind one lock: it is touched once per
-/// watcher batch and once per answered poll, never on the request hot path.
-struct History {
+/// All that the feed knows. The changes are touched once per watcher batch and
+/// once per answered poll; a request that hits the cache touches none of this.
+struct State {
+    /// The newest generation, whose invalidations may still be running.
+    begun: u64,
+    /// The newest generation whose invalidations are done; pollers wait on it.
+    published: u64,
+    /// Whether the watcher is running and has not reported losing events.
+    /// Until it is, the feed answers nothing, because an empty batch would
+    /// promise a client that nothing changed.
+    live: bool,
     changes: VecDeque<Change>,
     /// The newest generation that has lost a change to the retention bound,
     /// or been reset outright. A client behind it cannot be told precisely
@@ -67,17 +82,7 @@ pub struct Feed {
     /// Identifies this process. Generations restart with it, so a client
     /// holding another epoch's generation has nothing to compare against.
     epoch: u64,
-    /// Bumped by [`Self::begin`] before a batch's invalidations run. The cache
-    /// tier stamps every load with it; this is what lets a load notice it was
-    /// overtaken.
-    begun: AtomicU64,
-    /// Whether the watcher is running and has not reported losing events.
-    /// Until it is, the feed answers nothing, because an empty batch would
-    /// promise a client that nothing changed.
-    live: AtomicBool,
-    history: std::sync::Mutex<History>,
-    /// The newest published generation; pollers wait on it.
-    published: tokio::sync::watch::Sender<u64>,
+    state: watch::Sender<State>,
     retained: usize,
     hold: std::time::Duration,
 }
@@ -93,17 +98,15 @@ pub struct Batch {
 
 impl Feed {
     pub fn new(retained: usize, hold: std::time::Duration) -> Self {
-        let (published, _) = tokio::sync::watch::channel(0);
-
         Self {
             epoch: fresh_epoch(),
-            begun: AtomicU64::new(0),
-            live: AtomicBool::new(false),
-            history: std::sync::Mutex::new(History {
+            state: watch::Sender::new(State {
+                begun: 0,
+                published: 0,
+                live: false,
                 changes: VecDeque::new(),
                 floor: 0,
             }),
-            published,
             retained,
             hold,
         }
@@ -114,112 +117,118 @@ impl Feed {
         self.epoch
     }
 
-    #[inline]
+    #[cfg(test)]
     pub fn is_live(&self) -> bool {
-        self.live.load(Ordering::Acquire)
+        self.state.borrow().live
     }
 
     /// The watcher is running: from here on, every change it reports is
-    /// published.
+    /// published. Called once everything from before is dropped, which a client
+    /// that sees the feed answer relies on.
     pub fn go_live(&self) {
-        self.live.store(true, Ordering::Release);
+        self.state.send_modify(|state| state.live = true);
     }
 
-    /// The watcher failed or lost track of events, so the feed can no longer
-    /// vouch for anything. Held polls and every later one are refused, which
-    /// sends clients back to expiring on a timer.
-    pub fn fail(&self) {
-        self.live.store(false, Ordering::Release);
-        let generation = self.begin();
-        self.publish_reset(generation);
+    /// The watcher failed, so the feed can no longer say what changed. Every
+    /// poll is refused from here on, the held ones too, which sends clients
+    /// back to expiring on a timer. Opens a generation as [`Self::begin`] does.
+    pub fn fail(&self) -> u64 {
+        let mut begun = 0;
+        self.state.send_modify(|state| {
+            state.live = false;
+            state.begun += 1;
+            begun = state.begun;
+        });
+        begun
     }
 
     /// Open a generation. Called before the batch's invalidations run, so that
     /// a load started before this point is seen to have been overtaken.
     pub fn begin(&self) -> u64 {
-        self.begun.fetch_add(1, Ordering::SeqCst) + 1
+        let mut begun = 0;
+        self.state.send_if_modified(|state| {
+            state.begun += 1;
+            begun = state.begun;
+            false
+        });
+        begun
     }
 
-    /// The generation a load starting now is stamped with.
-    #[inline]
+    /// The generation a load starting now belongs to.
     pub fn current(&self) -> u64 {
-        self.begun.load(Ordering::SeqCst)
+        self.state.borrow().begun
     }
 
-    /// Whether nothing has begun since `generation`.
+    /// Caches what a load begun at `generation` read, with `insert`, unless a
+    /// generation has begun since. Then the invalidations of that one may
+    /// already have passed it by. `insert` runs under the lock, so it must not
+    /// wait or come back here.
     ///
-    /// A read-modify-write rather than a load, deliberately. The caller has
-    /// just inserted an entry stamped `generation` and is about to vouch for
-    /// it; the argument that a later bump's invalidation will see that insert
-    /// needs this read ordered before the bump in the counter's modification
-    /// order, so that the bump reads from it and synchronises with it. Two
-    /// plain atomic accesses on different sides of a `SeqCst` load give no
-    /// such happens-before edge; a read-modify-write on the same counter does.
-    #[inline]
-    pub fn unchanged_since(&self, generation: u64) -> bool {
-        self.begun.fetch_add(0, Ordering::SeqCst) == generation
+    /// What is refused may be stale: it can answer the requests that waited
+    /// for it, but no client may keep it.
+    pub fn admit(&self, generation: u64, insert: impl FnOnce()) -> bool {
+        let state = self.state.borrow();
+        let current = state.begun == generation;
+
+        if current {
+            insert();
+        }
+
+        drop(state);
+        current
     }
 
-    /// Record what a generation changed, then wake whoever is waiting on it.
+    /// Record what a generation changed, and wake whoever is waiting on it.
     pub fn publish(&self, generation: u64, changes: Vec<(Box<str>, Kind)>) {
-        let mut history = self.lock();
+        self.state.send_modify(|state| {
+            state
+                .changes
+                .extend(changes.into_iter().map(|(path, kind)| Change {
+                    generation,
+                    kind,
+                    path,
+                }));
 
-        for (path, kind) in changes {
-            history.changes.push_back(Change {
-                generation,
-                kind,
-                path,
-            });
-        }
-
-        while history.changes.len() > self.retained {
-            if let Some(evicted) = history.changes.pop_front() {
-                history.floor = history.floor.max(evicted.generation);
+            while state.changes.len() > self.retained {
+                if let Some(evicted) = state.changes.pop_front() {
+                    state.floor = state.floor.max(evicted.generation);
+                }
             }
-        }
 
-        drop(history);
-        self.published.send_replace(generation);
+            state.published = generation;
+        });
     }
 
     /// Publish a generation that tells every client to start over.
     pub fn publish_reset(&self, generation: u64) {
-        let mut history = self.lock();
-        history.changes.clear();
-        history.floor = generation;
-        drop(history);
-
-        self.published.send_replace(generation);
+        self.state.send_modify(|state| {
+            state.changes.clear();
+            state.floor = generation;
+            state.published = generation;
+        });
     }
 
     /// Answer a poll from a client at `(epoch, since)`, holding it while there
     /// is nothing newer to say. `None` when the feed is not live.
     pub async fn poll(&self, epoch: u64, since: u64) -> Option<Batch> {
-        if !self.is_live() {
-            return None;
-        }
+        let mut states = self.state.subscribe();
+        let news = |state: &State| !state.live || epoch != self.epoch || since != state.published;
+        let up_to_date = !news(&states.borrow());
 
-        let mut published = self.published.subscribe();
-
-        if epoch == self.epoch && since == *published.borrow_and_update() {
+        if up_to_date {
             // A timeout is the heartbeat, not an error: answer with an empty
             // batch at the same generation either way.
-            let _ = tokio::time::timeout(self.hold, published.changed()).await;
+            let _ = tokio::time::timeout(self.hold, states.wait_for(news)).await;
         }
 
-        if !self.is_live() {
-            return None;
-        }
-
-        Some(self.collect(epoch, since))
+        let state = states.borrow();
+        state.live.then(|| self.collect(&state, epoch, since))
     }
 
-    fn collect(&self, epoch: u64, since: u64) -> Batch {
-        let generation = *self.published.borrow();
-        let history = self.lock();
+    fn collect(&self, state: &State, epoch: u64, since: u64) -> Batch {
+        let generation = state.published;
 
-        if epoch != self.epoch || since > generation || since < history.floor {
-            drop(history);
+        if epoch != self.epoch || since > generation || since < state.floor {
             return Batch::reset(generation);
         }
 
@@ -230,13 +239,9 @@ impl Feed {
         // at the first one the client already has.
         let mut newest: HashMap<&str, Kind> = HashMap::new();
 
-        for change in history.changes.iter().rev() {
+        for change in state.changes.iter().rev() {
             if change.generation <= since {
                 break;
-            }
-
-            if change.generation > generation {
-                continue;
             }
 
             newest
@@ -261,18 +266,7 @@ impl Feed {
             list.push(path.into());
         }
 
-        drop(history);
         batch
-    }
-
-    fn lock(&self) -> std::sync::MutexGuard<'_, History> {
-        // A panic while holding this lock leaves the history at worst short of
-        // a batch, and every client would then miss it silently. Refusing to
-        // serve from it would be safer still, but a poisoned lock here means a
-        // panic in code that only pushes and pops, so recover the guard.
-        self.history
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
 

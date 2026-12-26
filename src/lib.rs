@@ -403,8 +403,7 @@ async fn receive_fs_events(
                     log::error!("watch receive error; the change feed stops: {e:?}");
                 }
 
-                state.store.invalidate_all();
-                state.store.feed().fail();
+                state.store.fail();
             }
         }
     }
@@ -1682,9 +1681,11 @@ mod tests {
             // and what is beneath it, out keeps the rest cacheable.
             let temp = tempfile::tempdir().unwrap();
             let state = setup_test_env(temp.path());
-            let directory = canonical(&state, "test_dir");
-            state.store.feed().begin();
-            state.store.plant_directory(&directory, 0).await;
+            for warm in ["", "other_test_dir"] {
+                state.store.directory_listing(warm).await.unwrap();
+            }
+            // The first load is of its name.
+            state.store.overtake_load(2);
 
             let resp = subtree_of(&state, "").await;
             assert!(!no_store(&resp));
@@ -3475,6 +3476,7 @@ mod tests {
 
             utils::cache::handle_fs_events(&events, &state.store).await;
 
+            assert!(!state.store.has_resolution("test_dir"));
             assert!(!state.store.has_directory(&root));
             assert!(!state.store.has_directory(&sub_dir));
             assert!(!state.store.has_content(&target));
@@ -4020,7 +4022,7 @@ mod tests {
             });
 
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-            state.store.feed().fail();
+            state.store.fail();
 
             let response = tokio::time::timeout(std::time::Duration::from_secs(5), waiting)
                 .await
@@ -4049,10 +4051,6 @@ mod tests {
             let batch = poll(&state, epoch, 0).await;
             assert!(batch.reset);
             assert_eq!(batch.generation, 1);
-
-            // A load that began before going live is overtaken.
-            state.store.plant_directory(&directory, 0).await;
-            assert!(no_store(&get(&state, "/get_dir_info?path=test_dir").await));
         }
 
         #[cfg(not(windows))]
@@ -4074,15 +4072,14 @@ mod tests {
 
         #[tokio::test]
         async fn a_load_overtaken_by_a_generation_is_served_once_and_not_kept() {
-            // Without the stamp, this entry - read before the change, cached
-            // after its invalidation - would be served as current until its
-            // TTL, and a client that had already applied the change would keep
-            // it for good.
+            // Were it cached, read before the change and too late for its
+            // invalidation, it would be served as current until its TTL, and a
+            // client that had already applied the change would keep it for good.
             let (_temp, state) = live(utils::cache::Config::default());
             let directory = canonical(&state, "test_dir");
 
-            state.store.plant_directory(&directory, 0).await;
-            state.store.feed().begin();
+            // The first load is of its name.
+            state.store.overtake_load(2);
 
             let response = get(&state, "/get_dir_info?path=test_dir").await;
             assert_eq!(response.status(), http::StatusCode::OK);
