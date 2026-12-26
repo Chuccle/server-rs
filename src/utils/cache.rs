@@ -82,8 +82,10 @@ impl Origin {
 /// an entry-count bound lets the former blow up the heap.
 #[derive(Debug, Clone, Copy)]
 pub struct Config {
+    /// How long an entry is kept. There is no idle limit beside it: `moka` can
+    /// hide an entry that went idle from the sweep after a folder moved, then
+    /// show it again to a lookup that had already begun, and to all after it.
     pub time_to_live: std::time::Duration,
-    pub time_to_idle: std::time::Duration,
     /// Budget for resolved paths and directory listings.
     pub metadata_bytes: u64,
     /// Budget for resident file contents.
@@ -103,7 +105,6 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             time_to_live: std::time::Duration::from_mins(5),
-            time_to_idle: std::time::Duration::from_mins(1),
             metadata_bytes: 256 * 1024 * 1024,
             content_bytes: 512 * 1024 * 1024,
             max_resident_file_bytes: 8 * 1024 * 1024,
@@ -411,14 +412,12 @@ impl Store {
                     .saturating_add(RESOLVED_OVERHEAD)
             })
             .time_to_live(config.time_to_live)
-            .time_to_idle(config.time_to_idle)
             .build_with_hasher(RandomState::default());
 
         let dirs = moka::future::Cache::builder()
             .max_capacity(config.metadata_bytes)
             .weigher(|_: &PathBuf, value: &Arc<DirNode>| value.weight)
             .time_to_live(config.time_to_live)
-            .time_to_idle(config.time_to_idle)
             .build_with_hasher(RandomState::default());
 
         let contents = moka::future::Cache::builder()
@@ -428,7 +427,6 @@ impl Store {
                 Content::Streamed => STREAMED_WEIGHT,
             })
             .time_to_live(config.time_to_live)
-            .time_to_idle(config.time_to_idle)
             .build_with_hasher(RandomState::default());
 
         Ok(Self {
@@ -491,6 +489,12 @@ impl Store {
                 let outcome = loader.as_mut().await;
                 #[cfg(test)]
                 self.overtake_if_due();
+                // `moka` only hides an entry that expired or that
+                // `invalidate_all` dropped, and replacing one shows it
+                // again for a moment. A change since may have made it
+                // stale without finding it, so it has to be gone first.
+                cache.invalidate(key).await;
+
                 let outcome = outcome.map(|value| self.admit(cache, key, value, generation));
                 Err(Loaded {
                     generation,
@@ -946,9 +950,6 @@ impl Store {
     }
 
     /// Whether a directory listing is currently resident.
-    ///
-    /// Unlike a `get`, this does not count as an access, so it will not reset
-    /// the entry's idle timer.
     pub fn has_directory(&self, canonical: &Path) -> bool {
         self.dirs.contains_key(canonical)
     }
@@ -958,8 +959,7 @@ impl Store {
         self.contents.contains_key(canonical)
     }
 
-    /// The `time_to_live`/`time_to_idle` each cache tier was actually built
-    /// with, for asserting that [`Config`] reaches every one of them.
+    /// The expiry each cache tier was actually built with, for asserting that [`Config`] reaches every one of them.
     ///
     /// This is the only thing about expiration this crate can test: `moka`
     /// reads `std::time::Instant::now()` internally rather than through
@@ -1126,6 +1126,40 @@ pub async fn handle_fs_events(events: &[notify_debouncer_full::DebouncedEvent], 
 mod tests {
     use super::*;
     use std::sync::atomic::Ordering;
+
+    /// Fails a test that has `moka` replace an entry, rather than insert one
+    /// where there is none.
+    struct NeverReplaced;
+
+    impl moka::Expiry<PathBuf, Content> for NeverReplaced {
+        fn expire_after_update(
+            &self,
+            _: &PathBuf,
+            _: &Content,
+            _: std::time::Instant,
+            _: Option<std::time::Duration>,
+        ) -> Option<std::time::Duration> {
+            panic!("the entry being replaced could be found again");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_entry_moka_hides_is_gone_before_another_takes_its_place() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("file"), b"").unwrap();
+
+        for time_to_live in [std::time::Duration::ZERO, Config::default().time_to_live] {
+            let mut store = Store::new(root.path(), Config::default()).unwrap();
+            store.contents = moka::future::Cache::builder()
+                .time_to_live(time_to_live)
+                .expire_after(NeverReplaced)
+                .build_with_hasher(RandomState::default());
+
+            store.file_content("file").await.unwrap();
+            store.reset(store.feed.begin());
+            store.file_content("file").await.unwrap();
+        }
+    }
 
     // Every answer is made of two entries, each of its own load.
     #[tokio::test]
@@ -1433,7 +1467,6 @@ mod tests {
 
         let config = Config {
             time_to_live: std::time::Duration::from_secs(42),
-            time_to_idle: std::time::Duration::from_secs(7),
             ..Config::default()
         };
 
@@ -1441,7 +1474,7 @@ mod tests {
 
         for policy in store.policies() {
             assert_eq!(policy.time_to_live(), Some(config.time_to_live));
-            assert_eq!(policy.time_to_idle(), Some(config.time_to_idle));
+            assert_eq!(policy.time_to_idle(), None);
         }
     }
 }
