@@ -35,6 +35,8 @@
 //! its batch is published, or through one outside the served root.
 //! Some it never reports: a write through a memory mapping, and on a network
 //! mount one made by another machine.
+//! An answer from before one is kept until the next reset, and there is one
+//! every minute, whatever the watcher does.
 //!
 //! # What orders it
 //!
@@ -216,7 +218,23 @@ impl Feed {
                 }
             }
 
-            state.published = generation;
+            // Everything may have expired since it began.
+            state.published = state.published.max(generation);
+        });
+    }
+
+    /// Runs `drop_everything` and tells every client to start over, as one step:
+    /// it can come in the middle of a batch, whose own generation then has
+    /// nothing left to tell a client that has heard of this one.
+    pub fn expire(&self, drop_everything: impl FnOnce()) {
+        #[cfg(test)]
+        step(Shared::Expire);
+        self.state.send_modify(|state| {
+            drop_everything();
+            state.begun += 1;
+            state.changes.clear();
+            state.floor = state.begun;
+            state.published = state.begun;
         });
     }
 
@@ -226,8 +244,8 @@ impl Feed {
         step(Shared::Published { moved: true });
         self.state.send_modify(|state| {
             state.changes.clear();
-            state.floor = generation;
-            state.published = generation;
+            state.floor = state.floor.max(generation);
+            state.published = state.published.max(generation);
         });
     }
 

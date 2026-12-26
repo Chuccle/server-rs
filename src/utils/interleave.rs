@@ -27,12 +27,18 @@ pub enum Shared {
     Begin,
     /// The same, as polls start to be refused.
     Fail,
+    /// All of these at once, but for the files.
+    Expire,
     /// The newest published generation, read or moved on.
     Published { moved: bool },
 }
 
 impl Shared {
     fn commutes_with(self, other: Self) -> bool {
+        if self == Self::Expire || other == Self::Expire {
+            return self == Self::Disk || other == Self::Disk;
+        }
+
         match (self, other) {
             (Self::Fail, other) | (other, Self::Fail) => {
                 Self::Begin.commutes_with(other)

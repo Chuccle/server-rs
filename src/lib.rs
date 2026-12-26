@@ -332,6 +332,24 @@ fn check_base_path(path: &std::path::Path) -> std::io::Result<()> {
 /// from the first of them.
 const BATCH_WINDOW: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// How long anything is kept, by this server or by a client that follows the
+/// feed, whatever the watcher says or does not say. The watcher only makes it
+/// shorter: it is never told of a write through a memory mapping, say, and may
+/// lose track of a directory.
+const KEPT_FOR: std::time::Duration = std::time::Duration::from_mins(1);
+
+/// The same once the watcher has failed. The driver keeps an answer as long
+/// without the feed.
+const UNWATCHED_KEPT_FOR: std::time::Duration = std::time::Duration::from_secs(4);
+
+/// Drops everything `every` so often, and has every client do the same.
+async fn expire(state: &AppState, every: std::time::Duration) {
+    loop {
+        tokio::time::sleep(every).await;
+        state.store.expire();
+    }
+}
+
 /// Watches the served root recursively, feeding file-system events to the cache and the
 /// change feed.
 ///
@@ -350,6 +368,10 @@ const BATCH_WINDOW: std::time::Duration = std::time::Duration::from_secs(2);
 /// buffer, `notify` stops watching without reporting an error or a rescan, so
 /// the feed would go on vouching for a tree nobody is watching.
 pub fn start_fs_watcher(state: std::sync::Arc<AppState>) {
+    let expired = state.clone();
+    // On its own, so that nothing the watcher does can hold it up.
+    tokio::spawn(async move { expire(&expired, KEPT_FOR).await });
+
     tokio::spawn(async move {
         loop {
             let ended = watch(&state).await;
@@ -357,6 +379,7 @@ pub fn start_fs_watcher(state: std::sync::Arc<AppState>) {
             state.store.fail();
 
             let retry = tokio::time::Instant::now() + REWATCH_INTERVAL;
+            let _ = tokio::time::timeout_at(retry, expire(&state, UNWATCHED_KEPT_FOR)).await;
             tokio::time::sleep_until(retry).await;
         }
     });
@@ -3994,6 +4017,44 @@ mod tests {
             assert_eq!(batch.generation, 1);
         }
 
+        /// For the timers to run in.
+        const SLACK: std::time::Duration = std::time::Duration::from_millis(100);
+
+        async fn content(state: &AppState, path: &str) -> bytes::Bytes {
+            match state.store.file_content(path).await.unwrap().1 {
+                utils::cache::Served::Resident(node) => node.data.clone(),
+                utils::cache::Served::Streamed(_) => unreachable!(),
+            }
+        }
+
+        // A write through a name outside the root is one the watcher is never
+        // told of.
+        #[tokio::test(start_paused = true)]
+        async fn nothing_is_kept_on_the_word_of_the_watcher_alone() {
+            let temp = tempfile::tempdir().unwrap();
+            let outside = tempfile::tempdir().unwrap();
+            let state = setup_test_env(temp.path());
+            let (file, other) = ("test_dir/file_in_dir.txt", outside.path().join("name"));
+            fs::hard_link(temp.path().join(file), &other).unwrap();
+            state.store.go_live();
+            let (epoch, mut since) = (state.store.feed().epoch(), 1);
+
+            start_fs_watcher(state.clone());
+
+            for bytes in ["new", "newer"] {
+                content(&state, file).await;
+                fs::write(&other, bytes).unwrap();
+                tokio::time::sleep(KEPT_FOR + SLACK).await;
+                assert_eq!(content(&state, file).await, bytes);
+
+                if state.store.feed().is_live() {
+                    let batch = poll(&state, epoch, since).await;
+                    assert!(batch.reset);
+                    since = batch.generation;
+                }
+            }
+        }
+
         /// What the loop asked of the watcher, and the generation begun by then.
         struct Asked(
             Arc<AppState>,
@@ -4122,6 +4183,26 @@ mod tests {
             fs::rename(&away, root).unwrap();
             tokio::time::sleep(REWATCH_INTERVAL).await;
             assert!(state.store.feed().is_live());
+        }
+
+        // Windows does not let go of a root that is being served.
+        #[cfg(not(windows))]
+        #[tokio::test(start_paused = true)]
+        async fn nothing_is_kept_for_long_once_the_watcher_failed() {
+            let temp = tempfile::tempdir().unwrap();
+            let state = setup_test_env(temp.path());
+            let (root, away) = (state.store.base(), temp.path().with_extension("away"));
+            fs::rename(root, &away).unwrap();
+            start_fs_watcher(state.clone());
+            tokio::time::sleep(UNWATCHED_KEPT_FOR / 2).await;
+            fs::rename(&away, root).unwrap();
+
+            for bytes in ["new", "newer"] {
+                content(&state, "test_dir/file_in_dir.txt").await;
+                fs::write(temp.path().join("test_dir/file_in_dir.txt"), bytes).unwrap();
+                tokio::time::sleep(UNWATCHED_KEPT_FOR + SLACK).await;
+                assert_eq!(content(&state, "test_dir/file_in_dir.txt").await, bytes);
+            }
         }
 
         // Through the real watcher, because what is under test is that nothing

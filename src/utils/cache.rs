@@ -831,6 +831,12 @@ impl Store {
         self.feed.go_live();
     }
 
+    /// Drops everything, and has every client do the same. It can come in the
+    /// middle of a batch.
+    pub fn expire(&self) {
+        self.feed.expire(|| self.drop_everything());
+    }
+
     /// The watcher failed, so nothing will say what goes stale from here on.
     pub fn fail(&self) {
         self.reset(self.feed.fail());
@@ -841,10 +847,14 @@ impl Store {
     fn reset(&self, generation: u64) {
         #[cfg(test)]
         interleave::step(interleave::Shared::Cache(None));
+        self.drop_everything();
+        self.feed.publish_reset(generation);
+    }
+
+    fn drop_everything(&self) {
         self.resolved.invalidate_all();
         self.dirs.invalidate_all();
         self.contents.invalidate_all();
-        self.feed.publish_reset(generation);
     }
 
     /// A file's bytes changed but its position in the tree did not: drop its
@@ -1406,6 +1416,120 @@ mod tests {
     fn no_order_of_a_request_and_the_watcher_starting_or_failing_keeps_a_stale_answer() {
         every_order_of_a_request_and(Store::go_live, false, 1);
         every_order_of_a_request_and(Store::fail, true, 0);
+    }
+
+    /// Runs every order of a client, a change to the file it asks for, and
+    /// everything being dropped: by the change's own thread if the watcher does
+    /// not report it, and otherwise at any point of its batch.
+    fn every_order_of_an_expiry_and_a_change(
+        reported: Option<fn(&Path) -> Event>,
+        before: Before,
+    ) -> usize {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .build()
+            .unwrap();
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("dir")).unwrap();
+        std::fs::write(root.path().join("dir/file"), b"").unwrap();
+        let metadata = root.path().join("dir/file").metadata().unwrap();
+        let published = |store: &Store| {
+            step(Shared::Published { moved: false });
+            interleave::block_on(store.feed.poll(0, 0))
+                .unwrap()
+                .generation
+        };
+
+        interleave::explore(|| {
+            let store = Arc::new(Store::new(root.path(), Config::default()).unwrap());
+            store.feed.go_live();
+            let file = store.base.join("dir/file");
+            let disk = Arc::new(AtomicU64::new(0));
+            // What the client keeps, and the generation it has applied.
+            let client = Arc::new(std::sync::Mutex::new((None, 0)));
+
+            if before == Before::Cached {
+                interleave::block_on(request(&store, &file, &disk, &metadata, before));
+            }
+
+            // Asks what it missed, if anything, which a poll then has at once.
+            let catch_up = move |store: &Store, (kept, applied): &mut (Option<u64>, u64)| {
+                if published(store) != *applied {
+                    step(Shared::Published { moved: false });
+                    let missed = store.feed.poll(store.feed.epoch(), *applied);
+                    let batch = interleave::block_on(missed).unwrap();
+                    assert!(batch.generation > *applied, "went back");
+                    *applied = batch.generation;
+
+                    if batch.reset
+                        || !batch.modified.is_empty()
+                        || !batch.created.is_empty()
+                        || !batch.removed.is_empty()
+                    {
+                        *kept = None;
+                    }
+                }
+            };
+
+            let mut threads: Vec<Box<dyn FnOnce() + Send>> = Vec::new();
+            let asked = (store.clone(), file.clone(), disk.clone());
+            let (keeps, metadata) = (client.clone(), metadata.clone());
+
+            threads.push(Box::new(move || {
+                let (store, file, disk) = asked;
+                let mut client = (None, 0);
+                catch_up(&store, &mut client);
+
+                let asking = request(&store, &file, &disk, &metadata, before);
+                let (read, freshness, _) = interleave::block_on(asking);
+                client.0 = (freshness == Freshness::Vouched).then_some(read);
+                catch_up(&store, &mut client);
+                *keeps.lock().unwrap() = client;
+            }));
+
+            let changed = (store.clone(), disk, runtime.handle().clone());
+
+            threads.push(Box::new(move || {
+                let (store, disk, runtime) = changed;
+                step(Shared::Disk);
+                disk.fetch_add(1, Ordering::SeqCst);
+
+                match reported {
+                    Some(report) => runtime.block_on(handle_fs_events(&[report(&file)], &store)),
+                    None => store.expire(),
+                }
+            }));
+
+            if reported.is_some() {
+                let store = store.clone();
+                threads.push(Box::new(move || store.expire()));
+            }
+
+            (threads, move || {
+                let mut client = client.lock().unwrap();
+                catch_up(&store, &mut client);
+                assert_ne!(client.0, Some(0), "kept past the change and the expiry");
+            })
+        })
+    }
+
+    #[test]
+    fn no_order_of_an_expiry_and_a_change_leaves_a_client_with_a_stale_answer() {
+        let [_, _, rescan] = REPORTS;
+
+        for before in [Before::Uncached, Before::Cached] {
+            every_order_of_an_expiry_and_a_change(None, before);
+            every_order_of_an_expiry_and_a_change(Some(rescan), before);
+        }
+    }
+
+    #[test]
+    #[ignore = "takes a minute; rust.yml runs it"]
+    fn no_order_of_an_expiry_and_a_batch_leaves_a_client_with_a_stale_answer() {
+        for report in &REPORTS[..2] {
+            let orders = every_order_of_an_expiry_and_a_change(Some(*report), Before::Uncached);
+            println!("{orders} orders");
+        }
     }
 
     /// Fails a test that has `moka` replace an entry, rather than insert one
