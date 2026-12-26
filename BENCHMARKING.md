@@ -196,31 +196,79 @@ performance exactly back to baseline. The lesson here: a syscall added to a
 "just in case" fast-path check is not free, and the fix was found by
 benchmarking the "no-op" case, not by reasoning about it.
 
-For cache-friendliness claims specifically (would the dense child index move
+`DirNode::child` is a binary search over the sorted children the listing was
+encoded from. It replaced a separate sorted array of name hashes, which was
+faster alone (8192 entries: about 60 ns against 125-155 ns) but made no
+difference that `store/warm/entry_metadata` could resolve, and cost every scan
+a second sort and four more arrays to keep in step.
+
+For cache-friendliness claims specifically (would a change move
 `cache-misses`), `perf stat -e cache-misses,...` is the right tool *if you have
 it* — see the limitation above.
 
-## A faster allocator only helps if you're still allocating
+## Measure the binary that ships: the musl allocator
 
-`mimalloc` as `#[global_allocator]` was tried and reverted. Measured both ways
-via `store/warm/*` in `benches/hot_path.rs` and via `loadgen` under real load
-(3 runs each, back to back, same corpus): warm-path throughput was
-indistinguishable with mimalloc in or out (~70k req/s on a 3000-entry listing,
-~160k req/s on entry metadata, both configurations, run-to-run spread larger
-than the gap between them). `dir_node/scan` - the allocation-heavy cold path,
-building `Vec<DirEntry>`, name strings, and the flatbuffer builder - did show
-a real, repeatable 2-5% improvement with mimalloc.
+`mimalloc` was first tried on a glibc build and ruled out: the warm path moved
+by less than the spread between runs, and only `dir_node/scan` gained, 2-5%.
+That is still true of glibc. But the Linux binary that ships is built for musl,
+whose allocator takes one lock for every thread, and hyper allocates on every
+request even when the store does not. Three interleaved runs, two cores each
+for the server and for `loadgen --connections 32`:
 
-The reason the warm path didn't move is the same reason it's fast: it was
-already redesigned to not allocate on a hit (`Bytes::clone` is a refcount bump,
-not a copy). A faster allocator has nothing to speed up on a path that isn't
-calling the allocator. This is worth having tried and ruled out rather than
-assumed either way - "swap in mimalloc" is exactly the kind of change that
-*sounds* like free throughput and, once the actual bottleneck has already been
-removed, measures as noise. If cache-miss-heavy traffic (low hit rate, high
-directory churn) turns out to matter for a given deployment, mimalloc is still
-worth revisiting for the 2-5% it gave the scan path specifically - it just
-isn't a blanket win here.
+| req/s | musl | musl + mimalloc | glibc |
+| --- | --- | --- | --- |
+| `/get_dir_entry_info`, warm | 88-105k | 160-174k | 162-165k |
+| `/get_file`, 20 kB resident | 88-92k | 128-136k | 130-138k |
+| `/get_dir_info`, 3000 entries | 61-67k | 66-74k | 68-73k |
+
+So it is the global allocator on musl and nowhere else. The cost is memory
+kept for reuse, 25-30 MB resident after a run where musl's own kept 5 MB.
+
+Fat LTO with one codegen unit was tried the same day and left out: within the
+noise on every row, for twice the build time.
+
+## Streaming a large file
+
+`loadgen --range` asks for consecutive ranges, as the driver does. Four
+connections, 256 MB file in the page cache, two cores a side, musl with
+mimalloc except where it says otherwise:
+
+| MiB/s | 128 KiB ranges | 1 MiB ranges |
+| --- | --- | --- |
+| `tokio::fs::File`, 64 KiB chunks, musl's allocator | 445-702 | 801-1127 |
+| one blocking read a chunk, a new 256 KiB buffer each | 1668-2095 | 3460-3682 |
+| `RWF_NOWAIT` first, recycled buffers | 2493-2714 | 4191-4636 |
+
+`tokio::fs::File` takes a trip to the blocking pool to seek and one per read,
+and copies every byte out of a buffer of its own. A read the page cache can
+answer needs no other thread: `RWF_NOWAIT` returns instead of waiting, and
+only a read that would wait takes the trip. Recycling the chunk buffers took
+resident memory after 16 connections from 135 MB to 30 MB.
+
+The same three over other shapes of load, as the lowest and highest of three
+interleaved 2 s runs in MiB/s. `--random SPAN` picks ranges at random; cold
+is an 8 GB file with the page cache dropped first; one core where it says so:
+
+| | tokio, musl | one blocking read | `RWF_NOWAIT` |
+| --- | --- | --- | --- |
+| cold, consecutive 128 KiB, 1 connection | 254-272 | 347-444 | 335-417 |
+| cold, consecutive 2 MiB, 1 connection | 668-709 | 737-941 | 1052-1184 |
+| cold, random 4 KiB, 1 connection | 14-15 | 16-19 | 19-23 |
+| cold, random 4 KiB, 16 connections | 39-42 | 81-84 | 79-84 |
+| cold, random 128 KiB, 4 connections | 441-486 | 746-884 | 948-1212 |
+| cold, random 1 MiB, 16 connections | 996-1246 | 2636-2665 | 2561-3080 |
+| warm, random 4 KiB, 1 connection | 16-23 | 17-29 | 21-37 |
+| warm, random 4 KiB, 16 connections | 42-44 | 88-105 | 120-164 |
+| warm, random 64 KiB, 64 connections | 530-574 | 1245-1357 | 1910-2048 |
+| warm, consecutive 1 MiB, 64 connections | 2173-2326 | 3353-3921 | 4729-5558 |
+| warm, consecutive 128 KiB, 4 connections, 1 core | 594-756 | 1093-1608 | 1742-1983 |
+| warm, random 4 KiB, 16 connections, 1 core | 51-66 | 89-106 | 101-122 |
+
+Reads that miss the page cache gain least from `RWF_NOWAIT`, since each still
+takes the trip, and lose nothing measurable by trying first.
+
+This is the server's ceiling, not a client's: over a link slower than it, a
+faster server shows up as idle CPU.
 
 ## Finding the real floor before optimizing further
 

@@ -28,15 +28,38 @@
 //! change the watcher reported up to `G`. That holds because the cache tier
 //! bumps [`Feed::begin`] before it invalidates anything and publishes after,
 //! and refuses to vouch for a load that a bump overtook - see
-//! [`crate::utils::cache::Stamped`]. Changes the watcher has not reported yet
+//! [`Feed::vouch`]. Changes the watcher has not reported yet
 //! (it debounces for two seconds) are not covered by anything.
+//!
+//! # What orders it
+//!
+//! One task, the watcher's, begins generations and publishes them, one at a
+//! time and in order. Everything a request is promised rests on three edges:
+//!
+//! - A load that notes generation `G` reads the disk as `G` found it, or
+//!   newer: [`Feed::current`] acquires what [`Feed::begin`] releases.
+//! - An entry vouched for is seen by the invalidations of every later
+//!   generation: [`Feed::begin`] acquires what [`Feed::vouch`] releases.
+//! - A client told of `G` asks after everything `G` dropped is gone: a poll
+//!   takes `published`'s lock, or acquires `live`, after the watcher's task
+//!   has let go of it.
+//!
+//! None compares two different atomics, so none needs `SeqCst`. The counter
+//! only goes up and is 64 bits wide, so an equal value is the same generation.
 //!
 //! [`Config::feed_hold`]: crate::utils::cache::Config::feed_hold
 
 use crate::generated::blorg_meta_flat as fb;
+#[cfg(test)]
+use crate::utils::interleave::{Shared, step};
 use bytes::Bytes;
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
+#[cfg(not(all(test, weak_memory)))]
+use std::sync::atomic::{AtomicBool, AtomicU64};
+
+#[cfg(all(test, weak_memory))]
+use loom::sync::atomic::{AtomicBool, AtomicU64};
 
 /// What happened to a path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,6 +67,22 @@ pub enum Kind {
     Modified,
     Created,
     Removed,
+}
+
+/// The generation a load began at, and whether what it read has been vouched
+/// for since; see [`Feed::vouch`].
+pub struct Stamp {
+    pub generation: u64,
+    vouched: AtomicBool,
+}
+
+impl From<u64> for Stamp {
+    fn from(generation: u64) -> Self {
+        Self {
+            generation,
+            vouched: AtomicBool::new(false),
+        }
+    }
 }
 
 /// One path the watcher reported, under the generation that reported it.
@@ -55,6 +94,8 @@ struct Change {
 
 /// The retained history. Everything behind one lock: it is touched once per
 /// watcher batch and once per answered poll, never on the request hot path.
+/// [`Feed::published`] moves on under it too, so that a poll finds every
+/// change up to the generation it answers with, and none after.
 struct History {
     changes: VecDeque<Change>,
     /// The newest generation that has lost a change to the retention bound,
@@ -120,48 +161,82 @@ impl Feed {
     }
 
     /// The watcher is running: from here on, every change it reports is
-    /// published.
+    /// published. Called once everything from before is dropped, which a client
+    /// that sees the feed answer relies on.
     pub fn go_live(&self) {
+        #[cfg(test)]
+        step(Shared::Published { moved: true });
         self.live.store(true, Ordering::Release);
     }
 
-    /// The watcher failed or lost track of events, so the feed can no longer
-    /// vouch for anything. Held polls and every later one are refused, which
-    /// sends clients back to expiring on a timer.
+    /// The watcher failed, so the feed can no longer vouch for anything. Every
+    /// later poll is refused, which sends clients back to expiring on a timer,
+    /// and so are the held ones once the reset that follows wakes them.
     pub fn fail(&self) {
-        self.live.store(false, Ordering::Release);
-        let generation = self.begin();
-        self.publish_reset(generation);
+        #[cfg(test)]
+        step(Shared::Published { moved: true });
+        self.live.store(false, Ordering::Relaxed);
     }
 
     /// Open a generation. Called before the batch's invalidations run, so that
     /// a load started before this point is seen to have been overtaken.
     pub fn begin(&self) -> u64 {
-        self.begun.fetch_add(1, Ordering::SeqCst) + 1
+        #[cfg(test)]
+        step(Shared::Begin);
+        self.begun.fetch_add(1, Ordering::AcqRel) + 1
     }
 
     /// The generation a load starting now is stamped with.
     #[inline]
     pub fn current(&self) -> u64 {
-        self.begun.load(Ordering::SeqCst)
+        #[cfg(test)]
+        step(Shared::Stamp);
+        self.begun.load(Ordering::Acquire)
     }
 
-    /// Whether nothing has begun since `generation`.
+    /// Whether an entry already in the cache may be handed out as current.
     ///
-    /// A read-modify-write rather than a load, deliberately. The caller has
-    /// just inserted an entry stamped `generation` and is about to vouch for
-    /// it; the argument that a later bump's invalidation will see that insert
-    /// needs this read ordered before the bump in the counter's modification
-    /// order, so that the bump reads from it and synchronises with it. Two
-    /// plain atomic accesses on different sides of a `SeqCst` load give no
-    /// such happens-before edge; a read-modify-write on the same counter does.
+    /// If no generation began since its load did, any that begins later
+    /// invalidates after it begins - so after this check, and after the insert
+    /// before it - and will remove the entry if it changed. Once vouched, an
+    /// entry stays vouched: that no generation had begun is a fact about the
+    /// entry, not about who asks or when, so the flag that records it orders
+    /// nothing.
+    ///
+    /// The counter is exchanged for itself rather than loaded. A load can miss
+    /// a bump that in turn misses the insert, and the stale entry stays. Two
+    /// writes to one counter come one after the other: a bump after this one
+    /// reads what it wrote and so sees the insert, and one before it makes the
+    /// exchange fail.
     #[inline]
-    pub fn unchanged_since(&self, generation: u64) -> bool {
-        self.begun.fetch_add(0, Ordering::SeqCst) == generation
+    pub fn vouch(&self, stamp: &Stamp) -> bool {
+        if stamp.vouched.load(Ordering::Relaxed) {
+            return true;
+        }
+
+        #[cfg(test)]
+        step(Shared::Vouch);
+        let current = self
+            .begun
+            .compare_exchange(
+                stamp.generation,
+                stamp.generation,
+                Ordering::Release,
+                Ordering::Relaxed,
+            )
+            .is_ok();
+
+        if current {
+            stamp.vouched.store(true, Ordering::Relaxed);
+        }
+
+        current
     }
 
     /// Record what a generation changed, then wake whoever is waiting on it.
     pub fn publish(&self, generation: u64, changes: Vec<(Box<str>, Kind)>) {
+        #[cfg(test)]
+        step(Shared::Published { moved: true });
         let mut history = self.lock();
 
         for (path, kind) in changes {
@@ -178,18 +253,19 @@ impl Feed {
             }
         }
 
-        drop(history);
         self.published.send_replace(generation);
+        drop(history);
     }
 
     /// Publish a generation that tells every client to start over.
     pub fn publish_reset(&self, generation: u64) {
+        #[cfg(test)]
+        step(Shared::Published { moved: true });
         let mut history = self.lock();
         history.changes.clear();
         history.floor = generation;
-        drop(history);
-
         self.published.send_replace(generation);
+        drop(history);
     }
 
     /// Answer a poll from a client at `(epoch, since)`, holding it while there
@@ -215,8 +291,8 @@ impl Feed {
     }
 
     fn collect(&self, epoch: u64, since: u64) -> Batch {
-        let generation = *self.published.borrow();
         let history = self.lock();
+        let generation = *self.published.borrow();
 
         if epoch != self.epoch || since > generation || since < history.floor {
             drop(history);
@@ -233,10 +309,6 @@ impl Feed {
         for change in history.changes.iter().rev() {
             if change.generation <= since {
                 break;
-            }
-
-            if change.generation > generation {
-                continue;
             }
 
             newest
@@ -351,4 +423,226 @@ fn fresh_epoch() -> u64 {
         });
 
     (nanos ^ u64::from(std::process::id()).rotate_left(32)) | 1
+}
+
+/// Every way weak memory allows requests and what overtakes them to run, on the
+/// real feed and explored by loom. `utils::interleave` tries the real cache's
+/// orders one step at a time; this one lets each processor see the others'
+/// writes late. rust.yml builds it with `--cfg weak_memory`.
+#[cfg(all(test, weak_memory))]
+mod tests {
+    use super::*;
+    use loom::sync::Arc;
+    use loom::sync::atomic::AtomicUsize;
+    use std::sync::OnceLock;
+
+    /// No entry in the slot.
+    const EMPTY: usize = usize::MAX;
+
+    struct Entry {
+        read: u64,
+        stamp: Stamp,
+    }
+
+    /// What requests read and where they cache it, with no more ordering
+    /// between threads than an entry handed from one to another needs. moka
+    /// gives at least that.
+    struct Model {
+        feed: Feed,
+        /// How many changes there have been, which is also the generation that
+        /// reports the last of them.
+        disk: AtomicU64,
+        /// Every entry there has been, by the request that loaded it. loom does
+        /// not see these: one is written before it goes in the slot, and read
+        /// after it is found there.
+        entries: [OnceLock<Entry>; 3],
+        /// Which entry is cached.
+        slot: AtomicUsize,
+        /// The generation a client has applied, standing in for `published`,
+        /// whose lock loom does not see.
+        applied: AtomicU64,
+    }
+
+    impl Model {
+        fn new() -> Self {
+            Self {
+                feed: Feed::new(1, std::time::Duration::ZERO),
+                disk: AtomicU64::new(0),
+                entries: [const { OnceLock::new() }; 3],
+                slot: AtomicUsize::new(EMPTY),
+                applied: AtomicU64::new(0),
+            }
+        }
+
+        fn insert(&self, number: usize) -> &Entry {
+            let generation = self.feed.current();
+            let read = self.disk.load(Ordering::Relaxed);
+            let entry = self.entries[number].get_or_init(|| Entry {
+                read,
+                stamp: Stamp::from(generation),
+            });
+            self.slot.store(number, Ordering::Release);
+
+            entry
+        }
+
+        fn invalidate(&self) {
+            if self.slot.load(Ordering::Acquire) != EMPTY {
+                self.slot.swap(EMPTY, Ordering::AcqRel);
+            }
+        }
+
+        fn cached(&self) -> Option<&Entry> {
+            match self.slot.load(Ordering::Acquire) {
+                EMPTY => None,
+                number => self.entries[number].get(),
+            }
+        }
+
+        /// `Store::load`, for a client that has applied `applied`.
+        fn request(&self, number: usize, applied: u64) {
+            let entry = self.cached().unwrap_or_else(|| self.insert(number));
+            self.answer(entry, applied);
+        }
+
+        fn answer(&self, entry: &Entry, applied: u64) {
+            if self.feed.vouch(&entry.stamp) {
+                assert!(entry.read >= applied, "{} after {applied}", entry.read);
+            } else {
+                self.invalidate();
+            }
+        }
+
+        fn follow(&self, number: usize) {
+            self.request(number, self.applied.load(Ordering::Acquire));
+        }
+
+        /// A change to the disk, and `handle_fs_events` on being told of it.
+        fn change(&self) {
+            self.disk.fetch_add(1, Ordering::Relaxed);
+            let generation = self.feed.begin();
+            self.invalidate();
+            self.applied.store(generation, Ordering::Release);
+        }
+
+        /// A change that is not reported, and `Store::reset` to make up for it.
+        fn reset(&self) -> u64 {
+            self.disk.fetch_add(1, Ordering::Relaxed);
+            let generation = self.feed.begin();
+            self.invalidate();
+            self.feed.publish_reset(generation);
+            generation
+        }
+    }
+
+    /// A request against `overtake`, then one more, which finds whatever they
+    /// left cached.
+    fn explore(overtake: fn(&Model)) {
+        loom::model(move || {
+            let model = Arc::new(Model::new());
+            let asking = Arc::clone(&model);
+            let ask = loom::thread::spawn(move || asking.follow(0));
+
+            overtake(&model);
+            ask.join().unwrap();
+
+            model.follow(1);
+        });
+    }
+
+    #[test]
+    fn no_reordering_keeps_an_answer_a_change_made_stale() {
+        explore(Model::change);
+    }
+
+    #[test]
+    fn nor_one_that_two_changes_made_stale() {
+        explore(|model| {
+            model.change();
+            model.change();
+        });
+    }
+
+    #[test]
+    fn nor_one_that_another_request_had_vouched_for() {
+        loom::model(|| {
+            let model = Arc::new(Model::new());
+            let (loading, sharing) = (Arc::clone(&model), Arc::clone(&model));
+
+            let load = loom::thread::spawn(move || loading.request(0, 0));
+            let share = loom::thread::spawn(move || {
+                let applied = sharing.applied.load(Ordering::Acquire);
+
+                if let Some(entry) = sharing.cached() {
+                    sharing.answer(entry, applied);
+                }
+            });
+
+            model.change();
+
+            load.join().unwrap();
+            share.join().unwrap();
+        });
+    }
+
+    // Two loads at once have too many orders to try them all, so this tries
+    // those with at most three switches away from a thread that could go on.
+    #[test]
+    fn nor_one_that_two_requests_loaded() {
+        let mut bounded = loom::model::Builder::new();
+        bounded.preemption_bound = Some(3);
+        bounded.check(|| {
+            let model = Arc::new(Model::new());
+            let threads = [0, 1].map(|number| {
+                let model = Arc::clone(&model);
+                loom::thread::spawn(move || model.follow(number))
+            });
+
+            model.change();
+
+            for thread in threads {
+                thread.join().unwrap();
+            }
+
+            model.follow(2);
+        });
+    }
+
+    #[test]
+    fn a_client_that_finds_the_feed_live_is_given_nothing_from_before() {
+        loom::model(|| {
+            let model = Arc::new(Model::new());
+            model.request(0, 0);
+            let asking = Arc::clone(&model);
+            let ask = loom::thread::spawn(move || {
+                if asking.feed.is_live() {
+                    asking.request(1, 1);
+                }
+            });
+
+            model.reset();
+            model.feed.go_live();
+
+            ask.join().unwrap();
+        });
+    }
+
+    #[test]
+    fn a_client_woken_by_the_watcher_failing_finds_the_feed_off() {
+        loom::model(|| {
+            let model = Arc::new(Model::new());
+            model.feed.go_live();
+            let asking = Arc::clone(&model);
+            let ask = loom::thread::spawn(move || {
+                if asking.applied.load(Ordering::Acquire) == 1 {
+                    assert!(!asking.feed.is_live());
+                }
+            });
+
+            model.feed.fail();
+            model.applied.store(model.reset(), Ordering::Release);
+
+            ask.join().unwrap();
+        });
+    }
 }

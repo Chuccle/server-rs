@@ -43,16 +43,18 @@
 //! not the one the client asked by.
 
 use crate::error::AppError;
-// See `crate::utils::hash` for why these caches do not use the default hasher.
-use crate::utils::feed::{Feed, Kind};
-use crate::utils::hash::RandomState;
+use crate::utils::feed::{Feed, Kind, Stamp};
+#[cfg(test)]
+use crate::utils::interleave::{self, RandomState};
 use crate::utils::{flat, meta::RawMeta, path};
 use bytes::Bytes;
+#[cfg(not(test))]
+use foldhash::fast::RandomState;
 use futures_util::future::join_all;
 use std::collections::HashSet;
+use std::hash::Hash;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Whether a response was assembled without touching the filesystem.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,8 +86,10 @@ impl Origin {
 /// an entry-count bound lets the former blow up the heap.
 #[derive(Debug, Clone, Copy)]
 pub struct Config {
+    /// How long an entry is kept. There is no idle limit beside it: `moka` can
+    /// hide an entry that went idle from the sweep after a folder moved, then
+    /// show it again to a lookup that had already begun, and to all after it.
     pub time_to_live: std::time::Duration,
-    pub time_to_idle: std::time::Duration,
     /// Budget for resolved paths and directory listings.
     pub metadata_bytes: u64,
     /// Budget for resident file contents.
@@ -105,7 +109,6 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             time_to_live: std::time::Duration::from_mins(5),
-            time_to_idle: std::time::Duration::from_mins(1),
             metadata_bytes: 256 * 1024 * 1024,
             content_bytes: 512 * 1024 * 1024,
             max_resident_file_bytes: 8 * 1024 * 1024,
@@ -115,45 +118,13 @@ impl Default for Config {
     }
 }
 
-/// `u32` offsets are widened here rather than with `as`, which keeps the
-/// truncation lints happy. On a 64-bit target it compiles to nothing.
-#[inline]
-fn widen(value: u32) -> usize {
-    usize::try_from(value).unwrap_or(usize::MAX)
-}
-
-/// A scanned directory, laid out for the only two questions asked of it: "give
-/// me the whole listing" and "give me one child's metadata".
-///
-/// # Layout
-///
-/// Nothing here is a per-entry allocation. Names are one contiguous string
-/// addressed by a compressed-row offset array, and the lookup index is a dense
-/// sorted `u64` array so that a binary search walks a handful of sequential
-/// cache lines instead of chasing a string pointer at every probe.
-///
-/// `metas` stays row-major rather than being split field-by-field, because both
-/// of its access patterns want whole rows: a child lookup reads exactly one
-/// [`RawMeta`] (a single cache line), and the listing that reads every field of
-/// every row is encoded once here and never walked again. Splitting it would
-/// turn one cache line into four.
+/// A scanned directory: its listing as it is sent, and its children by name
+/// for looking one up.
 pub struct DirNode {
     listing: Bytes,
     own: RawMeta,
-
-    /// Child names concatenated in name order.
-    names: Box<str>,
-    /// `names[offsets[i]..offsets[i + 1]]` is child `i`. Length is `n + 1`.
-    offsets: Box<[u32]>,
-    /// Child metadata, in the same order as `offsets`.
-    metas: Box<[RawMeta]>,
-
-    /// Child name hashes in ascending order - the array the search actually
-    /// probes.
-    hashes: Box<[u64]>,
-    /// `slots[i]` is the child index whose name hashes to `hashes[i]`.
-    slots: Box<[u32]>,
-
+    /// In name order.
+    children: Box<[(Box<str>, RawMeta)]>,
     weight: u32,
 }
 
@@ -267,49 +238,16 @@ impl DirNode {
 
         let listing = flat::listing(&children);
 
-        let mut names = String::with_capacity(children.iter().map(|(name, _)| name.len()).sum());
-        let mut offsets = Vec::with_capacity(children.len() + 1);
-        let mut metas = Vec::with_capacity(children.len());
-        let mut index = Vec::with_capacity(children.len());
-
-        offsets.push(0);
-
-        for (position, (name, meta)) in children.iter().enumerate() {
-            names.push_str(name);
-            offsets.push(u32::try_from(names.len()).unwrap_or(u32::MAX));
-            metas.push(*meta);
-            index.push((
-                crate::utils::hash::name(name),
-                u32::try_from(position).unwrap_or(u32::MAX),
-            ));
-        }
-
-        // Sorting by hash lets the lookup binary-search a dense scalar array.
-        // Names stay in name order so the listing above is stable.
-        index.sort_unstable_by_key(|&(hash, _)| hash);
-
-        let mut hashes = Vec::with_capacity(index.len());
-        let mut slots = Vec::with_capacity(index.len());
-        for (hash, position) in index {
-            hashes.push(hash);
-            slots.push(position);
-        }
-
         let footprint = listing.len()
-            + names.len()
-            + offsets.len() * size_of::<u32>()
-            + metas.len() * size_of::<RawMeta>()
-            + hashes.len() * size_of::<u64>()
-            + slots.len() * size_of::<u32>();
+            + children
+                .iter()
+                .map(|child| size_of_val(child) + child.0.len())
+                .sum::<usize>();
 
         Ok(Self {
             listing,
             own: RawMeta::from_cap(&own_metadata),
-            names: names.into_boxed_str(),
-            offsets: offsets.into_boxed_slice(),
-            metas: metas.into_boxed_slice(),
-            hashes: hashes.into_boxed_slice(),
-            slots: slots.into_boxed_slice(),
+            children: children.into_boxed_slice(),
             weight: u32::try_from(footprint).unwrap_or(u32::MAX),
         })
     }
@@ -328,16 +266,13 @@ impl DirNode {
 
     /// How many entries the listing holds.
     #[inline]
-    pub fn entries(&self) -> usize {
-        self.metas.len()
+    pub const fn entries(&self) -> usize {
+        self.children.len()
     }
 
     /// Every child in name order, the order the listing holds them in.
     pub fn children(&self) -> impl Iterator<Item = (&str, RawMeta)> {
-        self.metas
-            .iter()
-            .enumerate()
-            .filter_map(|(child, meta)| Some((self.name_of(child)?, *meta)))
+        self.children.iter().map(|(name, meta)| (&**name, *meta))
     }
 
     /// The subdirectories in the order of the listing's `subdirectories`, so
@@ -354,29 +289,12 @@ impl DirNode {
     /// the on-disk spelling, so an exact comparison is correct even on
     /// case-insensitive filesystems.
     pub fn child(&self, name: &str) -> Option<RawMeta> {
-        let wanted = crate::utils::hash::name(name);
-        let mut probe = self.hashes.partition_point(|hash| *hash < wanted);
+        let position = self
+            .children
+            .binary_search_by(|(child, _)| (**child).cmp(name))
+            .ok()?;
 
-        // Equal hashes sit next to each other, so a collision costs a short
-        // forward scan. The name comparison is what settles it.
-        while self.hashes.get(probe) == Some(&wanted) {
-            let child = widen(*self.slots.get(probe)?);
-
-            if self.name_of(child) == Some(name) {
-                return self.metas.get(child).copied();
-            }
-
-            probe += 1;
-        }
-
-        None
-    }
-
-    fn name_of(&self, child: usize) -> Option<&str> {
-        let start = widen(*self.offsets.get(child)?);
-        let end = widen(*self.offsets.get(child + 1)?);
-
-        self.names.get(start..end)
+        self.children.get(position).map(|(_, meta)| *meta)
     }
 }
 
@@ -395,20 +313,18 @@ pub struct FileNode {
 /// staleness; with it, a client that has already applied the change would keep
 /// the stale answer indefinitely. So an entry is vouched for only once
 /// something has seen that no generation began after its stamp - see
-/// [`Store::vouch`] - and an entry that cannot be is dropped rather than
+/// [`Feed::vouch`] - and an entry that cannot be is dropped rather than
 /// served as current.
 pub struct Stamped<T> {
     pub value: T,
-    generation: u64,
-    vouched: AtomicBool,
+    stamp: Stamp,
 }
 
 impl<T> Stamped<T> {
     fn new(value: T, generation: u64) -> Arc<Self> {
         Arc::new(Self {
             value,
-            generation,
-            vouched: AtomicBool::new(false),
+            stamp: Stamp::from(generation),
         })
     }
 }
@@ -515,14 +431,12 @@ impl Store {
                     .saturating_add(RESOLVED_OVERHEAD)
             })
             .time_to_live(config.time_to_live)
-            .time_to_idle(config.time_to_idle)
             .build_with_hasher(RandomState::default());
 
         let dirs = moka::future::Cache::builder()
             .max_capacity(config.metadata_bytes)
             .weigher(|_: &PathBuf, value: &Arc<Stamped<Arc<DirNode>>>| value.value.weight)
             .time_to_live(config.time_to_live)
-            .time_to_idle(config.time_to_idle)
             .build_with_hasher(RandomState::default());
 
         let contents = moka::future::Cache::builder()
@@ -534,7 +448,6 @@ impl Store {
                 },
             )
             .time_to_live(config.time_to_live)
-            .time_to_idle(config.time_to_idle)
             .build_with_hasher(RandomState::default());
 
         Ok(Self {
@@ -565,24 +478,73 @@ impl Store {
         &self.feed
     }
 
-    /// Whether `entry` may be handed out as current.
-    ///
-    /// Called after the entry is in the cache. If no generation began since its
-    /// load did, any that begins later invalidates after it begins - so after
-    /// this check, and after the insert before it - and will remove the entry
-    /// if it changed. Once vouched, an entry stays vouched: the argument does
-    /// not depend on who asks.
+    /// Whether `entry`, which is in the cache, may be handed out as current.
     fn vouch<T>(&self, entry: &Stamped<T>) -> bool {
-        if entry.vouched.load(Ordering::Acquire) {
-            return true;
+        self.feed.vouch(&entry.stamp)
+    }
+
+    /// `key`'s entry in `cache`, from `loader` when it is not there. Requests
+    /// that miss together share one load. A failure is not cached, and nor is
+    /// an entry the feed cannot vouch for, which this request alone is
+    /// answered with. A load shared from an earlier generation than this request
+    /// may be of what has since changed, even one vouched for since it ended,
+    /// so the request looks again.
+    ///
+    /// The generation is read before the load starts, which is what
+    /// [`Feed::vouch`] rests on.
+    async fn load<K, Q, V>(
+        &self,
+        cache: &moka::future::Cache<K, Arc<Stamped<V>>, RandomState>,
+        key: &Q,
+        loader: impl Future<Output = Result<V, AppError>> + Send,
+    ) -> Result<(Arc<Stamped<V>>, Origin, Freshness), AppError>
+    where
+        K: std::borrow::Borrow<Q> + Hash + Eq + Send + Sync + 'static,
+        Q: ToOwned<Owned = K> + Hash + Eq + Sync + ?Sized,
+        V: Send + Sync + 'static,
+    {
+        let (entry, origin) = if let Some(entry) = cache.get(key).await {
+            (entry, Origin::Cache)
+        } else {
+            let generation = self.feed.current();
+            let mut loader = std::pin::pin!(loader);
+
+            loop {
+                let stamped = async {
+                    let outcome = loader.as_mut().await;
+                    // `moka` only hides an entry that expired or that
+                    // `invalidate_all` dropped, and replacing one shows it
+                    // again for a moment. A change since may have made it
+                    // stale without finding it, so it has to be gone first.
+                    cache.invalidate(key).await;
+                    outcome
+                        .map(|value| Stamped::new(value, generation))
+                        .map_err(|error| (error, generation))
+                };
+
+                match cache.try_get_with(key.to_owned(), stamped).await {
+                    Ok(entry) if entry.stamp.generation >= generation => {
+                        break (entry, Origin::Filesystem);
+                    }
+                    Err(failure) if failure.1 >= generation => return Err(failure.0),
+                    Ok(_) | Err(_) => {}
+                }
+
+                // What was shared may be in the cache for good reason: nothing
+                // has changed it since.
+                if let Some(entry) = cache.get(key).await {
+                    break (entry, Origin::Cache);
+                }
+            }
+        };
+
+        let vouched = self.vouch(&entry);
+
+        if !vouched {
+            cache.invalidate(key).await;
         }
 
-        if self.feed.unchanged_since(entry.generation) {
-            entry.vouched.store(true, Ordering::Release);
-            return true;
-        }
-
-        false
+        Ok((entry, origin, Freshness::of(vouched)))
     }
 
     /// The paths a client knows these by, spelled as a request would spell them.
@@ -791,37 +753,17 @@ impl Store {
         let (canonical, resolved, named) = self.resolve(&key).await?;
         let mut opened = None;
 
-        let (entry, origin) = if let Some(entry) = self.contents.get(&*canonical).await {
-            (entry, resolved)
-        } else {
-            let cache_key = canonical.to_path_buf();
-            let load_path = cache_key.clone();
+        let content = async {
+            let path = canonical.to_path_buf();
             let root = Arc::clone(&self.root);
             let limit = self.config.max_resident_file_bytes;
-            let generation = self.feed.current();
-            let opened = &mut opened;
+            let (content, file) =
+                tokio::task::spawn_blocking(move || load_content(&root, &path, limit)).await??;
+            opened = file;
 
-            let entry = self
-                .contents
-                .try_get_with(cache_key, async move {
-                    let (content, file) =
-                        tokio::task::spawn_blocking(move || load_content(&root, &load_path, limit))
-                            .await
-                            .map_err(AppError::from)??;
-                    *opened = file;
-
-                    Ok::<_, AppError>(Stamped::new(content, generation))
-                })
-                .await?;
-
-            (entry, Origin::Filesystem)
+            Ok(content)
         };
-
-        let vouched = self.vouch(&entry);
-
-        if !vouched {
-            self.contents.invalidate(&*canonical).await;
-        }
+        let (entry, loaded, current) = self.load(&self.contents, &*canonical, content).await?;
 
         let served = match (&entry.value, opened) {
             (Content::Resident(node), _) => Served::Resident(Arc::clone(node)),
@@ -829,7 +771,7 @@ impl Store {
             (Content::Streamed, None) => Served::Streamed(self.open_file(&canonical).await?),
         };
 
-        Ok((canonical, served, origin, named.and(Freshness::of(vouched))))
+        Ok((canonical, served, resolved.and(loaded), named.and(current)))
     }
 
     /// Request key to canonical path, coalescing concurrent cold lookups so a
@@ -838,98 +780,72 @@ impl Store {
     /// Only successes are cached. Cached names are hints: every later
     /// filesystem access still goes through the opened export root.
     async fn resolve(&self, key: &str) -> Result<(Arc<Path>, Origin, Freshness), AppError> {
-        let (entry, origin) = if let Some(entry) = self.resolved.get(key).await {
-            (entry, Origin::Cache)
-        } else {
+        let resolution = async {
             let base = self.base.clone();
-            let owned = key.to_owned();
-            let resolve_key = owned.clone();
-            let generation = self.feed.current();
+            let key = key.to_owned();
 
-            let entry = self
-                .resolved
-                .try_get_with(owned, async move {
-                    let resolution = tokio::task::spawn_blocking(move || {
-                        let canonical = path::resolve_blocking(&base, &resolve_key)?;
-                        let aliased = !path::spells(&base, &canonical, &resolve_key);
+            tokio::task::spawn_blocking(move || {
+                let canonical = path::resolve_blocking(&base, &key)?;
+                let aliased = !path::spells(&base, &canonical, &key);
 
-                        Ok::<_, AppError>(Resolution {
-                            canonical: Arc::from(canonical),
-                            aliased,
-                        })
-                    })
-                    .await??;
-
-                    Ok::<_, AppError>(Stamped::new(resolution, generation))
+                Ok(Resolution {
+                    canonical: Arc::from(canonical),
+                    aliased,
                 })
-                .await?;
-
-            (entry, Origin::Filesystem)
+            })
+            .await?
         };
+        let (entry, origin, current) = self.load(&self.resolved, key, resolution).await?;
+        let named = Freshness::of(!entry.value.aliased);
 
-        let vouched = self.vouch(&entry);
-
-        if !vouched {
-            self.resolved.invalidate(key).await;
-        }
-
-        let freshness = Freshness::of(vouched && !entry.value.aliased);
-
-        Ok((Arc::clone(&entry.value.canonical), origin, freshness))
+        Ok((
+            Arc::clone(&entry.value.canonical),
+            origin,
+            current.and(named),
+        ))
     }
 
     async fn dir_node(
         &self,
         canonical: &Path,
     ) -> Result<(Arc<DirNode>, Origin, Freshness), AppError> {
-        let (entry, origin) = if let Some(entry) = self.dirs.get(canonical).await {
-            (entry, Origin::Cache)
-        } else {
-            let cache_key = canonical.to_path_buf();
-            let scan_path = cache_key.clone();
+        let node = async {
+            let path = canonical.to_path_buf();
             let root = Arc::clone(&self.root);
-            let generation = self.feed.current();
 
-            let entry = self
-                .dirs
-                .try_get_with(cache_key, async move {
-                    let node = tokio::task::spawn_blocking(move || {
-                        DirNode::scan(&root.open_dir(&scan_path)?)
-                    })
-                    .await??;
-
-                    Ok::<_, AppError>(Stamped::new(Arc::new(node), generation))
-                })
-                .await?;
-
-            (entry, Origin::Filesystem)
+            tokio::task::spawn_blocking(move || {
+                Ok(Arc::new(DirNode::scan(&root.open_dir(&path)?)?))
+            })
+            .await?
         };
+        let (entry, origin, current) = self.load(&self.dirs, canonical, node).await?;
 
-        let vouched = self.vouch(&entry);
-
-        if !vouched {
-            self.dirs.invalidate(canonical).await;
-        }
-
-        Ok((Arc::clone(&entry.value), origin, Freshness::of(vouched)))
+        Ok((Arc::clone(&entry.value), origin, current))
     }
 
     /// The watch is in place, so the feed can start vouching. Whatever was
-    /// loaded before it was may already be stale with no event to say so:
-    /// drop it under a new generation, so a load still running is overtaken,
-    /// and start every client over from there.
+    /// loaded before it was may already be stale with no event to say so, so
+    /// it is dropped first, and every client starts over from there.
     pub fn go_live(&self) {
-        let generation = self.feed.begin();
-        self.invalidate_all();
+        self.reset(self.feed.begin());
         self.feed.go_live();
-        self.feed.publish_reset(generation);
     }
 
-    /// Drop everything. Used when the watcher reports it lost track of events.
-    pub fn invalidate_all(&self) {
+    /// The watcher failed, so nothing will say what goes stale from here on.
+    pub fn fail(&self) {
+        self.feed.fail();
+        self.reset(self.feed.begin());
+    }
+
+    /// Drop everything, under a generation already begun, and have every client
+    /// do the same.
+    fn reset(&self, generation: u64) {
+        #[cfg(test)]
+        interleave::step(interleave::Shared::Cache(None));
         self.resolved.invalidate_all();
         self.dirs.invalidate_all();
         self.contents.invalidate_all();
+        self.feed.publish_reset(generation);
     }
 
     /// A file's bytes changed but its position in the tree did not: drop its
@@ -968,6 +884,12 @@ impl Store {
             }
         }
 
+        // By ancestor rather than by root, so that a batch of many roots (a
+        // checkout, an unpacked archive) costs each entry its own depth and
+        // not the size of the batch.
+        let roots: HashSet<&Path> = roots.iter().map(PathBuf::as_path).collect();
+        let moved = |path: &Path| path.ancestors().any(|ancestor| roots.contains(ancestor));
+
         // `invalidate_entries_if` would do this same prefix sweep, but
         // opting into it (`support_invalidation_closures`) taxes every single
         // `get()` on every cache tier - measured at 5-13% on the warm path,
@@ -975,29 +897,33 @@ impl Store {
         // off-hot-path event of a directory actually moving. `iter()` needs
         // no such opt-in: same sweep, paid only when a structural event
         // actually happens.
-        for (key, _) in &self.dirs {
-            if roots.iter().any(|root| key.starts_with(root.as_path())) {
-                self.dirs.invalidate(&*key).await;
-            }
-        }
-
-        for (key, _) in &self.contents {
-            if roots.iter().any(|root| key.starts_with(root.as_path())) {
-                self.contents.invalidate(&*key).await;
-            }
-        }
+        drop_if(&self.dirs, |key, _| moved(key)).await;
+        drop_if(&self.contents, |key, _| moved(key)).await;
 
         // A resolution through a symlink ends under the symlink's target, so
         // an event naming the symlink matches none of them, and which symlinks
         // it went through is not kept.
-        for (key, value) in &self.resolved {
-            if value.value.aliased
-                || roots
-                    .iter()
-                    .any(|root| value.value.canonical.starts_with(root))
-            {
-                self.resolved.invalidate(&*key).await;
-            }
+        drop_if(&self.resolved, |_, resolution| {
+            resolution.aliased || moved(&resolution.canonical)
+        })
+        .await;
+    }
+}
+
+/// Drops every entry of `cache` that `gone` picks.
+async fn drop_if<K, V>(
+    cache: &moka::future::Cache<K, Arc<Stamped<V>>, RandomState>,
+    gone: impl Fn(&K, &V) -> bool,
+) where
+    K: Hash + Eq + Send + Sync + 'static,
+    V: Send + Sync + 'static,
+{
+    #[cfg(test)]
+    interleave::step(interleave::Shared::Cache(None));
+
+    for (key, entry) in cache {
+        if gone(&key, &entry.value) {
+            cache.invalidate(&*key).await;
         }
     }
 }
@@ -1028,10 +954,12 @@ impl Store {
         self.dirs.invalidate(canonical).await;
     }
 
+    /// Whether a request key's canonical path is currently resident.
+    pub fn has_resolution(&self, key: &str) -> bool {
+        self.resolved.contains_key(key)
+    }
+
     /// Whether a directory listing is currently resident.
-    ///
-    /// Unlike a `get`, this does not count as an access, so it will not reset
-    /// the entry's idle timer.
     pub fn has_directory(&self, canonical: &Path) -> bool {
         self.dirs.contains_key(canonical)
     }
@@ -1041,8 +969,7 @@ impl Store {
         self.contents.contains_key(canonical)
     }
 
-    /// The `time_to_live`/`time_to_idle` each cache tier was actually built
-    /// with, for asserting that [`Config`] reaches every one of them.
+    /// The expiry each cache tier was actually built with, for asserting that [`Config`] reaches every one of them.
     ///
     /// This is the only thing about expiration this crate can test: `moka`
     /// reads `std::time::Instant::now()` internally rather than through
@@ -1123,13 +1050,11 @@ pub async fn handle_fs_events(events: &[notify_debouncer_full::DebouncedEvent], 
     let mut structural: HashSet<PathBuf> = HashSet::new();
 
     for event in events {
-        crate::log_trace!("Processing file watch event: {:?}", event);
+        log::trace!("Processing file watch event: {event:?}");
 
         if event.need_rescan() {
-            crate::log_warn!("File watch rescan flag received, dropping all cached state");
-            let generation = store.feed.begin();
-            store.invalidate_all();
-            store.feed.publish_reset(generation);
+            log::warn!("File watch rescan flag received, dropping all cached state");
+            store.reset(store.feed.begin());
             return;
         }
 
@@ -1149,7 +1074,7 @@ pub async fn handle_fs_events(events: &[notify_debouncer_full::DebouncedEvent], 
             }
 
             _ => {
-                crate::log_trace!("Unhandled event type: {:?}", event.kind);
+                log::trace!("Unhandled event type: {:?}", event.kind);
             }
         }
     }
@@ -1210,9 +1135,430 @@ pub async fn handle_fs_events(events: &[notify_debouncer_full::DebouncedEvent], 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use interleave::{Shared, step};
+    use notify_debouncer_full::DebouncedEvent;
+    use notify_debouncer_full::notify::event::{Event, EventKind, Flag, ModifyKind, RenameMode};
+    use std::sync::atomic::AtomicU64;
+    use std::sync::atomic::Ordering;
+
+    /// The cache of contents is a store's third.
+    const CONTENTS: usize = 2;
+
+    /// The file before the changes to it.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Before {
+        /// The first change creates it.
+        Absent,
+        Uncached,
+        Cached,
+    }
+
+    /// What a request is answered with, whether that was vouched for, and
+    /// the newest generation published when it began. Not found is an answer
+    /// of 0, held to what a vouched one is: nothing in it says it may be stale.
+    async fn request(
+        store: &Store,
+        file: &Path,
+        disk: &AtomicU64,
+        metadata: &std::fs::Metadata,
+        before: Before,
+    ) -> (u64, Freshness, u64) {
+        step(Shared::Published { moved: false });
+        let published = store
+            .feed
+            .poll(0, 0)
+            .await
+            .map_or(0, |batch| batch.generation);
+
+        let loader = async {
+            step(Shared::Disk);
+            let read = disk.load(Ordering::SeqCst);
+            step(Shared::Cache(Some(CONTENTS)));
+
+            if before == Before::Absent && read == 0 {
+                return Err(AppError::NotFound);
+            }
+
+            Ok(Content::Resident(Arc::new(FileNode {
+                data: Bytes::copy_from_slice(&read.to_le_bytes()),
+                representation: crate::utils::http::Representation::of(file, metadata, 8),
+            })))
+        };
+        let (entry, _, freshness) = match store.load(&store.contents, file, loader).await {
+            Ok(answer) => answer,
+            Err(error) => {
+                assert_eq!(error, AppError::NotFound);
+                return (0, Freshness::Vouched, published);
+            }
+        };
+
+        let Content::Resident(node) = &entry.value else {
+            unreachable!("the loader returns nothing else");
+        };
+
+        (
+            u64::from_le_bytes((*node.data).try_into().unwrap()),
+            freshness,
+            published,
+        )
+    }
+
+    /// Runs every order of some requests for one file and the events of some
+    /// changes to it, each of which the watcher reports as `report` has it.
+    /// The real `Store::load` and `handle_fs_events` do the work; the file is a
+    /// number that each change raises by one, which is also the generation that
+    /// reports it.
+    fn every_order_of(
+        report: fn(&Path) -> Event,
+        before: Before,
+        requests: usize,
+        changes: u64,
+    ) -> usize {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .build()
+            .unwrap();
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("dir")).unwrap();
+        std::fs::write(root.path().join("dir/file"), b"").unwrap();
+        let metadata = root.path().join("dir/file").metadata().unwrap();
+
+        interleave::explore(|| {
+            let store = Arc::new(Store::new(root.path(), Config::default()).unwrap());
+            store.feed.go_live();
+            let file = store.base.join("dir/file");
+            let disk = Arc::new(AtomicU64::new(0));
+
+            if before == Before::Cached {
+                interleave::block_on(request(&store, &file, &disk, &metadata, before));
+            }
+
+            let mut threads: Vec<Box<dyn FnOnce() + Send>> = Vec::new();
+
+            for _ in 0..requests {
+                let (store, file, disk) = (store.clone(), file.clone(), disk.clone());
+                let metadata = metadata.clone();
+
+                threads.push(Box::new(move || {
+                    let (read, freshness, published) =
+                        interleave::block_on(request(&store, &file, &disk, &metadata, before));
+
+                    assert!(
+                        freshness == Freshness::Unvouched || read >= published,
+                        "vouched for {read} to a client that had applied {published}"
+                    );
+                }));
+            }
+
+            let watcher = (store.clone(), disk.clone(), runtime.handle().clone());
+
+            threads.push(Box::new(move || {
+                let (store, disk, runtime) = watcher;
+                let event = report(&store.base.join("dir/file"));
+                let events = [DebouncedEvent::new(event, std::time::Instant::now())];
+
+                for _ in 0..changes {
+                    step(Shared::Disk);
+                    disk.fetch_add(1, Ordering::SeqCst);
+                    runtime.block_on(handle_fs_events(&events, &store));
+                }
+            }));
+
+            let metadata = &metadata;
+
+            (threads, move || {
+                let ask = || interleave::block_on(request(&store, &file, &disk, metadata, before));
+                let (read, freshness, _) = ask();
+
+                assert!(
+                    freshness == Freshness::Unvouched || read == changes,
+                    "{read} was kept past every change"
+                );
+                assert_eq!(ask(), (changes, Freshness::Vouched, changes));
+            })
+        })
+    }
+
+    /// What a watcher can report a change to the file as, which are the three
+    /// ways to drop what it made stale: the paths an event names, everything
+    /// beneath them, and everything there is.
+    const REPORTS: [fn(&Path) -> Event; 3] = [
+        |file| Event::new(EventKind::Modify(ModifyKind::Any)).add_path(file.to_path_buf()),
+        |file| {
+            Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::Any)))
+                .add_path(file.parent().unwrap().to_path_buf())
+        },
+        |_| Event::new(EventKind::Other).set_flag(Flag::Rescan),
+    ];
+
+    // An answer vouched for after the change that made it stale was published
+    // is one a client keeps for good.
+    #[test]
+    fn no_order_of_a_request_and_a_change_vouches_for_a_stale_answer() {
+        for report in REPORTS {
+            for before in [Before::Absent, Before::Uncached, Before::Cached] {
+                every_order_of(report, before, 1, 1);
+            }
+        }
+    }
+
+    // A second change can overtake the load that the first one caused.
+    #[test]
+    #[ignore = "takes a minute; rust.yml runs it"]
+    fn no_order_of_a_request_and_two_changes_vouches_for_a_stale_answer() {
+        for report in REPORTS {
+            println!("{} orders", every_order_of(report, Before::Uncached, 1, 2));
+        }
+    }
+
+    // Requests that miss together share one load, which may have begun before
+    // the change that the later of them comes after. How the change is dropped
+    // makes no difference to that, and a rename's has too many orders to run.
+    #[test]
+    #[ignore = "takes a minute; rust.yml runs it"]
+    fn no_order_of_two_requests_and_a_change_vouches_for_a_stale_answer() {
+        let [in_place, _, rescan] = REPORTS;
+
+        for (report, before) in [
+            (in_place, Before::Uncached),
+            (rescan, Before::Uncached),
+            (rescan, Before::Absent),
+        ] {
+            println!("{} orders", every_order_of(report, before, 2, 1));
+        }
+    }
+
+    /// Runs every order of a request and the watcher starting or failing, with
+    /// a change just before that nothing reports. A client the feed answers
+    /// must be given `generation`: later is after it failed, and earlier is
+    /// before it dropped what it did not see change.
+    fn every_order_of_a_request_and(watcher: fn(&Store), live: bool, generation: u64) {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("file"), b"").unwrap();
+        let metadata = root.path().join("file").metadata().unwrap();
+
+        interleave::explore(|| {
+            let store = Arc::new(Store::new(root.path(), Config::default()).unwrap());
+            let disk = Arc::new(AtomicU64::new(0));
+            let ask = {
+                let (store, disk, metadata) = (store.clone(), disk.clone(), metadata.clone());
+                let file = store.base.join("file");
+                move || {
+                    interleave::block_on(request(&store, &file, &disk, &metadata, Before::Uncached))
+                }
+            };
+
+            if live {
+                store.feed.go_live();
+            }
+
+            let (loading, polled) = (ask.clone(), store.clone());
+            let threads: Vec<Box<dyn FnOnce() + Send>> = vec![
+                Box::new(move || {
+                    step(Shared::Published { moved: false });
+                    if let Some(batch) = interleave::block_on(polled.feed.poll(0, 0)) {
+                        assert_eq!(batch.generation, generation);
+                    }
+
+                    let (read, freshness, published) = loading();
+                    assert!(
+                        freshness == Freshness::Unvouched || read >= published,
+                        "vouched for {read} to a client that had applied {published}"
+                    );
+                }),
+                Box::new(move || {
+                    step(Shared::Disk);
+                    disk.fetch_add(1, Ordering::SeqCst);
+                    watcher(&store);
+                }),
+            ];
+
+            (threads, move || {
+                let (read, freshness, _) = ask();
+                assert!(
+                    freshness == Freshness::Unvouched || read == 1,
+                    "{read} was kept though nothing would report that it changed"
+                );
+            })
+        });
+    }
+
+    // Either overtakes a load as a change does, or what the load read before
+    // stays cached with nothing left to drop it.
+    #[test]
+    fn no_order_of_a_request_and_the_watcher_starting_or_failing_keeps_a_stale_answer() {
+        every_order_of_a_request_and(Store::go_live, false, 1);
+        every_order_of_a_request_and(Store::fail, true, 0);
+    }
+
+    thread_local! {
+        /// What to do once the next load on this thread is cached, and before
+        /// the requests waiting on it are told.
+        static ONCE_CACHED: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// Calls [`ONCE_CACHED`]. `moka` asks this of an entry it has just inserted.
+    struct OnceCached;
+
+    impl moka::Expiry<PathBuf, Arc<Stamped<Content>>> for OnceCached {
+        fn expire_after_create(
+            &self,
+            _: &PathBuf,
+            _: &Arc<Stamped<Content>>,
+            _: std::time::Instant,
+        ) -> Option<std::time::Duration> {
+            if let Some(act) = ONCE_CACHED.take() {
+                act();
+            }
+            None
+        }
+    }
+
+    // A load's answer is in the cache a moment before the requests sharing it
+    // are told. Another request can have it vouched for in that moment, and a
+    // change can then drop it, before one that comes after the change joins.
+    #[test]
+    fn a_load_that_ended_before_a_change_does_not_answer_a_request_after_it() {
+        type Answer = (u64, Freshness, u64);
+        type Asked = std::pin::Pin<Box<dyn Future<Output = Answer>>>;
+
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("file"), b"").unwrap();
+        let metadata = root.path().join("file").metadata().unwrap();
+        let mut store = Store::new(root.path(), Config::default()).unwrap();
+        store.contents = moka::future::Cache::builder()
+            .expire_after(OnceCached)
+            .build_with_hasher(RandomState::default());
+        store.feed.go_live();
+        let store = Arc::new(store);
+        let disk = Arc::new(AtomicU64::new(0));
+        let ask = {
+            let (store, disk) = (store.clone(), disk.clone());
+            move || -> Asked {
+                let (store, disk, metadata) = (store.clone(), disk.clone(), metadata.clone());
+                Box::pin(async move {
+                    let file = store.base.join("file");
+                    request(&store, &file, &disk, &metadata, Before::Uncached).await
+                })
+            }
+        };
+        let joined = std::rc::Rc::new(std::cell::RefCell::new(None));
+
+        ONCE_CACHED.set(Some(Box::new({
+            let (ask, joined, handle) = (ask.clone(), joined.clone(), runtime.handle().clone());
+            move || {
+                assert_eq!(interleave::block_on(ask()), (0, Freshness::Vouched, 0));
+
+                disk.fetch_add(1, Ordering::SeqCst);
+                let event = Event::new(EventKind::Modify(ModifyKind::Any))
+                    .add_path(store.base.join("file"));
+                let events = [DebouncedEvent::new(event, std::time::Instant::now())];
+                let _entered = handle.enter();
+                interleave::block_on(handle_fs_events(&events, &store));
+
+                let mut asked = ask();
+                let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+                assert!(asked.as_mut().poll(&mut context).is_pending());
+                joined.replace(Some(asked));
+            }
+        })));
+
+        interleave::block_on(ask());
+        let asked = joined.take().unwrap();
+        assert_eq!(interleave::block_on(asked), (1, Freshness::Vouched, 1));
+    }
+
+    /// Fails a test that has `moka` replace an entry, rather than insert one
+    /// where there is none.
+    struct NeverReplaced;
+
+    impl moka::Expiry<PathBuf, Arc<Stamped<Content>>> for NeverReplaced {
+        fn expire_after_update(
+            &self,
+            _: &PathBuf,
+            _: &Arc<Stamped<Content>>,
+            _: std::time::Instant,
+            _: Option<std::time::Duration>,
+        ) -> Option<std::time::Duration> {
+            panic!("the entry being replaced could be found again");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_entry_moka_hides_is_gone_before_another_takes_its_place() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("file"), b"").unwrap();
+
+        for time_to_live in [std::time::Duration::ZERO, Config::default().time_to_live] {
+            let mut store = Store::new(root.path(), Config::default()).unwrap();
+            store.contents = moka::future::Cache::builder()
+                .time_to_live(time_to_live)
+                .expire_after(NeverReplaced)
+                .build_with_hasher(RandomState::default());
+
+            store.file_content("file").await.unwrap();
+            store.reset(store.feed.begin());
+            store.file_content("file").await.unwrap();
+        }
+    }
 
     // Make the parent listing miss while preserving warm resolution. This
     // forces the real direct-stat fallback rather than serving safe old bytes.
+    // Every answer is made of two entries, and a client keeps it as long as
+    // the older of them would allow.
+    #[tokio::test]
+    async fn an_answer_is_vouched_for_only_when_both_entries_behind_it_are() {
+        async fn ask(store: &Store, endpoint: usize) -> Freshness {
+            match endpoint {
+                0 => store.directory_listing("dir").await.unwrap().2,
+                1 => store.entry_metadata("").await.unwrap().2,
+                2 => store.entry_metadata("dir/file").await.unwrap().2,
+                _ => store.file_content("dir/file").await.unwrap().3,
+            }
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("dir")).unwrap();
+        std::fs::write(root.path().join("dir/file"), b"").unwrap();
+        let store = Store::new(root.path(), Config::default()).unwrap();
+        let (dir, file) = (store.base.join("dir"), store.base.join("dir/file"));
+
+        for (endpoint, key, canonical, listing) in [
+            (0, "dir", &dir, Some(&dir)),
+            (1, "", &store.base, Some(&store.base)),
+            (2, "dir/file", &file, Some(&dir)),
+            (3, "dir/file", &file, None),
+        ] {
+            assert_eq!(ask(&store, endpoint).await, Freshness::Vouched);
+            let overtaken = store.feed.current();
+            store.feed.begin();
+
+            let resolution = Resolution {
+                canonical: Arc::from(canonical.as_path()),
+                aliased: false,
+            };
+            store
+                .resolved
+                .insert(key.to_owned(), Stamped::new(resolution, overtaken))
+                .await;
+            assert_eq!(ask(&store, endpoint).await, Freshness::Unvouched);
+            assert_eq!(ask(&store, endpoint).await, Freshness::Vouched);
+
+            if let Some(listing) = listing {
+                store.plant_directory(listing, overtaken).await;
+            } else {
+                store
+                    .contents
+                    .insert(file.clone(), Stamped::new(Content::Streamed, overtaken))
+                    .await;
+            }
+            assert_eq!(ask(&store, endpoint).await, Freshness::Unvouched);
+            assert_eq!(ask(&store, endpoint).await, Freshness::Vouched);
+        }
+    }
+
     #[tokio::test]
     async fn direct_metadata_fallback_cannot_escape_a_warm_resolution() {
         let root = tempfile::tempdir().unwrap();
@@ -1252,6 +1598,48 @@ mod tests {
             assert!(matches!(served, Served::Streamed(_)));
             assert_eq!(from, origin);
             assert_eq!(walks(), request);
+        }
+    }
+
+    // The sweep matches an entry by its ancestors, so it has to find a root at
+    // any height above it, and must not take a sibling whose name only begins
+    // with a root's.
+    #[tokio::test]
+    async fn a_structural_change_drops_what_is_beneath_it_and_nothing_beside_it() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        for name in ["moved/deep/er", "moved_not", "other"] {
+            std::fs::create_dir_all(temp.path().join(name)).expect("dir");
+            std::fs::write(temp.path().join(name).join("file"), b"x").expect("write");
+        }
+        let store = Store::new(temp.path(), Config::default()).expect("store");
+
+        for name in ["moved/deep/er", "moved_not", "other"] {
+            store.directory_listing(name).await.expect("listing");
+            store
+                .file_content(&format!("{name}/file"))
+                .await
+                .expect("file");
+        }
+
+        let mut roots: Vec<PathBuf> = (0..100)
+            .map(|index| store.base().join(format!("absent_{index}")))
+            .collect();
+        roots.push(store.base().join("moved"));
+        store.invalidate_subtree(&roots).await;
+
+        for (name, kept) in [
+            ("moved/deep/er", false),
+            ("moved_not", true),
+            ("other", true),
+        ] {
+            let directory = store.base().join(name);
+            assert_eq!(store.has_directory(&directory), kept, "{name}");
+            assert_eq!(
+                store.has_content(&directory.join("file")),
+                kept,
+                "{name}/file"
+            );
+            assert_eq!(store.resolved.contains_key(name), kept, "{name} resolved");
         }
     }
 
@@ -1449,7 +1837,6 @@ mod tests {
 
         let config = Config {
             time_to_live: std::time::Duration::from_secs(42),
-            time_to_idle: std::time::Duration::from_secs(7),
             ..Config::default()
         };
 
@@ -1457,7 +1844,7 @@ mod tests {
 
         for policy in store.policies() {
             assert_eq!(policy.time_to_live(), Some(config.time_to_live));
-            assert_eq!(policy.time_to_idle(), Some(config.time_to_idle));
+            assert_eq!(policy.time_to_idle(), None);
         }
     }
 }

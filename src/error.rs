@@ -51,17 +51,9 @@ impl From<tokio::task::JoinError> for AppError {
     }
 }
 
-/// Unwraps the `Arc` that `moka`'s `try_get_with` returns to every waiter of a
-/// failed coalesced load.
-impl From<std::sync::Arc<Self>> for AppError {
-    fn from(error: std::sync::Arc<Self>) -> Self {
-        *error
-    }
-}
-
 impl axum::response::IntoResponse for AppError {
     fn into_response(self) -> axum::response::Response {
-        crate::log_error!("API error: {self}");
+        log::error!("API error: {self}");
 
         let status = match self {
             Self::PermissionDenied | Self::PathTraversal => axum::http::StatusCode::FORBIDDEN,
