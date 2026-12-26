@@ -57,7 +57,7 @@ tokio = { version = "1.52.3", features = [
     "sync",
     "time",
 ] }
-notify-debouncer-full = "0.8.0"
+notify = "9.0.0"
 moka = {  version = "0.12.15", features = ["future"] }
 # Already in the tree via axum/hyper; subtree listings look up a batch of
 # directories at once, and a streamed file is a stream of its chunks.
