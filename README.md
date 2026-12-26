@@ -33,6 +33,10 @@ A metadata answer the feed cannot vouch for is marked `Cache-Control: no-store`.
 
 The watcher is not told of writes through a memory mapping, of what another machine writes on a network mount, or of a filesystem mounted over a served directory.
 
+So the watcher only makes answers go sooner. Once a minute the server drops everything it has cached and has every client do the same, whatever the watcher says.
+
+Until a failed watch is up again, and from the start if it cannot be set up, everything is dropped every 4 s.
+
 ## Subtree listings
 
 `GET /get_dir_info?path=P&subtree=N` answers with `P`'s listing plus, in its `descendants`, the listings of the directories beneath it, breadth first, until the next one would take the answer past `N` entries; `P`'s listing counts its entries and each one beneath it its entries plus one, and `N` is capped at 65536. A listing the change feed cannot vouch for is left out, with everything beneath it, so that the rest of the answer can still be cached. A descendant names its directory by position: the `subdirectory`-th entry of listing `parent`, where 0 is `P` itself. Without `subtree` the answer is the plain listing, as before.
