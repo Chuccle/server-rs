@@ -4,7 +4,7 @@
 //!
 //! # Contract
 //!
-//! Every debounced batch of watcher events is one *generation*. A client asks
+//! Every batch of watcher events is one *generation*. A client asks
 //! `GET /get_changes?epoch=E&since=G` and gets back, as a `ChangeBatch`, every
 //! path that changed after generation `G`, the generation that brings it up
 //! to date, and this process's epoch. When it is already up to date the
@@ -18,9 +18,10 @@
 //!
 //! `reset` is the answer whenever a precise one is impossible: a different
 //! epoch (the server restarted, so nothing the client holds is anchored to
-//! anything), a generation older than what is still retained, or a watcher
-//! that reported it lost events. A client must then drop everything it cached
-//! and start again from the batch's generation.
+//! anything), a generation older than what is still retained, a watcher that
+//! reported it lost events, or a file written through one of several hard
+//! links, whose other names are not known. A client must then drop everything
+//! it cached and start again from the batch's generation.
 //!
 //! # What a client may conclude
 //!
@@ -29,7 +30,12 @@
 //! bumps [`Feed::begin`] before it invalidates anything and publishes after,
 //! and refuses to vouch for a load that a bump overtook - see
 //! [`Feed::vouch`]. Changes the watcher has not reported yet
-//! (it debounces for two seconds) are not covered by anything.
+//! (it gathers them for two seconds) are not covered by anything.
+//! Nor is a write through a hard link that is itself gone, or renamed, before
+//! its batch is published, or through one outside the served root.
+//! Some it never reports: a write through a memory mapping, and on a network
+//! mount one made by another machine. An answer from before one is kept until
+//! it expires.
 //!
 //! # What orders it
 //!

@@ -55,6 +55,7 @@ use std::collections::HashSet;
 use std::hash::Hash;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Whether a response was assembled without touching the filesystem.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -103,6 +104,9 @@ pub struct Config {
     /// How many changed paths the feed keeps for clients that are behind. A
     /// client further behind than this is told to reset.
     pub feed_retained: usize,
+    /// How long an answer is kept once the watcher has failed, when nothing
+    /// says that it changed. The driver keeps one as long without the feed.
+    pub unwatched_time_to_live: std::time::Duration,
 }
 
 impl Default for Config {
@@ -114,6 +118,7 @@ impl Default for Config {
             max_resident_file_bytes: 8 * 1024 * 1024,
             feed_hold: std::time::Duration::from_secs(20),
             feed_retained: 16384,
+            unwatched_time_to_live: std::time::Duration::from_secs(4),
         }
     }
 }
@@ -318,6 +323,7 @@ pub struct FileNode {
 pub struct Stamped<T> {
     pub value: T,
     stamp: Stamp,
+    loaded: std::time::Instant,
 }
 
 impl<T> Stamped<T> {
@@ -325,6 +331,7 @@ impl<T> Stamped<T> {
         Arc::new(Self {
             value,
             stamp: Stamp::from(generation),
+            loaded: std::time::Instant::now(),
         })
     }
 }
@@ -397,6 +404,8 @@ pub struct Store {
     dirs: PathCache<Arc<DirNode>>,
     contents: PathCache<Content>,
     feed: Feed,
+    /// The watcher failed, so no event will drop an entry that goes stale.
+    unwatched: AtomicBool,
     subtree_lookups: tokio::sync::Semaphore,
 }
 
@@ -458,6 +467,7 @@ impl Store {
             dirs,
             contents,
             feed: Feed::new(config.feed_retained, config.feed_hold),
+            unwatched: AtomicBool::new(false),
             subtree_lookups: tokio::sync::Semaphore::new(SUBTREE_BATCH),
         })
     }
@@ -483,6 +493,12 @@ impl Store {
         self.feed.vouch(&entry.stamp)
     }
 
+    /// Whether `entry` is too old to use without a watcher to say it changed.
+    fn outlived<T>(&self, entry: &Stamped<T>) -> bool {
+        self.unwatched.load(Ordering::Relaxed)
+            && entry.loaded.elapsed() >= self.config.unwatched_time_to_live
+    }
+
     /// `key`'s entry in `cache`, from `loader` when it is not there. Requests
     /// that miss together share one load. A failure is not cached, and nor is
     /// an entry the feed cannot vouch for, which this request alone is
@@ -503,7 +519,15 @@ impl Store {
         Q: ToOwned<Owned = K> + Hash + Eq + Sync + ?Sized,
         V: Send + Sync + 'static,
     {
-        let (entry, origin) = if let Some(entry) = cache.get(key).await {
+        let cached = match cache.get(key).await {
+            Some(entry) if self.outlived(&entry) => {
+                cache.invalidate(key).await;
+                None
+            }
+            cached => cached,
+        };
+
+        let (entry, origin) = if let Some(entry) = cached {
             (entry, Origin::Cache)
         } else {
             let generation = self.feed.current();
@@ -832,7 +856,10 @@ impl Store {
     }
 
     /// The watcher failed, so nothing will say what goes stale from here on.
+    /// What is loaded now is kept only for
+    /// [`Config::unwatched_time_to_live`].
     pub fn fail(&self) {
+        self.unwatched.store(true, Ordering::Relaxed);
         self.feed.fail();
         self.reset(self.feed.begin());
     }
@@ -1031,7 +1058,7 @@ fn load_content(
     ))
 }
 
-/// Translate a debounced batch of filesystem events into cache invalidations,
+/// Translate a batch of filesystem events into cache invalidations,
 /// and publish the batch to the change feed as one generation.
 ///
 /// Events are split by what they actually invalidate. Content changes are the
@@ -1042,9 +1069,9 @@ fn load_content(
 /// the last, which is the order [`Stamped`] depends on: a load that began
 /// before the batch is seen to have been overtaken, and a client that sees the
 /// batch can trust anything it reads afterwards to reflect it.
-pub async fn handle_fs_events(events: &[notify_debouncer_full::DebouncedEvent], store: &Store) {
-    use notify_debouncer_full::notify::EventKind;
-    use notify_debouncer_full::notify::event::ModifyKind;
+pub async fn handle_fs_events(events: impl IntoIterator<Item = &notify::Event>, store: &Store) {
+    use notify::EventKind;
+    use notify::event::ModifyKind;
 
     let mut content_changes: HashSet<PathBuf> = HashSet::new();
     let mut structural: HashSet<PathBuf> = HashSet::new();
@@ -1106,15 +1133,19 @@ pub async fn handle_fs_events(events: &[notify_debouncer_full::DebouncedEvent], 
     // it exists now, after the batch: a rename reports both of its paths, and
     // only this tells the old one from the new.
     let exists = tokio::task::spawn_blocking(move || {
-        structural
-            .iter()
-            .map(|path| path.symlink_metadata().is_ok())
-            .collect::<Vec<_>>()
+        (!content_changes.iter().any(|path| has_other_links(path))).then(|| {
+            structural
+                .iter()
+                .map(|path| path.symlink_metadata().is_ok())
+                .collect::<Vec<_>>()
+        })
     })
     .await;
 
-    let Ok(exists) = exists else {
-        store.feed.publish_reset(generation);
+    // A file changed through one hard link changed under names the watcher
+    // does not give, so any of them may be cached.
+    let Ok(Some(exists)) = exists else {
+        store.reset(generation);
         return;
     };
 
@@ -1132,12 +1163,27 @@ pub async fn handle_fs_events(events: &[notify_debouncer_full::DebouncedEvent], 
     store.feed.publish(generation, changes);
 }
 
+#[cfg(unix)]
+fn has_other_links(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+
+    // A directory's links are its own and its children's `..`.
+    path.symlink_metadata()
+        .is_ok_and(|metadata| !metadata.is_dir() && metadata.nlink() > 1)
+}
+
+/// The standard library does not give a file's link count on Windows, where
+/// the feed is off and clients expire answers on a timer.
+#[cfg(not(unix))]
+const fn has_other_links(_: &Path) -> bool {
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use interleave::{Shared, step};
-    use notify_debouncer_full::DebouncedEvent;
-    use notify_debouncer_full::notify::event::{Event, EventKind, Flag, ModifyKind, RenameMode};
+    use notify::event::{Event, EventKind, Flag, ModifyKind, RenameMode};
     use std::sync::atomic::AtomicU64;
     use std::sync::atomic::Ordering;
 
@@ -1255,7 +1301,7 @@ mod tests {
             threads.push(Box::new(move || {
                 let (store, disk, runtime) = watcher;
                 let event = report(&store.base.join("dir/file"));
-                let events = [DebouncedEvent::new(event, std::time::Instant::now())];
+                let events = [event];
 
                 for _ in 0..changes {
                     step(Shared::Disk);
@@ -1454,7 +1500,7 @@ mod tests {
                 disk.fetch_add(1, Ordering::SeqCst);
                 let event = Event::new(EventKind::Modify(ModifyKind::Any))
                     .add_path(store.base.join("file"));
-                let events = [DebouncedEvent::new(event, std::time::Instant::now())];
+                let events = [event];
                 let _entered = handle.enter();
                 interleave::block_on(handle_fs_events(&events, &store));
 
