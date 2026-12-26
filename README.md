@@ -33,6 +33,9 @@ A metadata answer the feed cannot vouch for is marked `Cache-Control: no-store`.
 
 The watcher is not told of writes through a memory mapping, nor, on a network mount, of what another machine writes. An answer such a write made stale can be kept until it expires.
 
+Once the watcher has failed, or if the watch cannot be set up, the server keeps an answer for 4 s at most, since nothing will tell it that the file changed.
+
+
 ## Subtree listings
 
 `GET /get_dir_info?path=P&subtree=N` answers with `P`'s listing plus, in its `descendants`, the listings of the directories beneath it, breadth first, until the next one would take the answer past `N` entries; `P`'s listing counts its entries and each one beneath it its entries plus one, and `N` is capped at 65536. A listing the change feed cannot vouch for is left out, with everything beneath it, so that the rest of the answer can still be cached. A descendant names its directory by position: the `subdirectory`-th entry of listing `parent`, where 0 is `P` itself. Without `subtree` the answer is the plain listing, as before.

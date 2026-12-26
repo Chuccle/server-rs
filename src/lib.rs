@@ -380,6 +380,7 @@ pub fn start_fs_watcher(state: std::sync::Arc<AppState>) {
                     "Failed to watch {}; the change feed stays off: {e:?}",
                     path.display()
                 );
+                state.store.fail();
                 return;
             }
         };
@@ -4124,6 +4125,35 @@ mod tests {
             })
             .await
             .expect("every name should be reported, and no other");
+        }
+
+        #[tokio::test]
+        async fn nothing_outlives_its_limit_once_the_watcher_failed() {
+            let (temp, state) = live(utils::cache::Config {
+                unwatched_time_to_live: std::time::Duration::ZERO,
+                ..utils::cache::Config::default()
+            });
+            let read = || async {
+                let (_, content, _, _) = state
+                    .store
+                    .file_content("test_dir/file_in_dir.txt")
+                    .await
+                    .unwrap();
+                match content {
+                    utils::cache::Served::Resident(node) => node.data.clone(),
+                    utils::cache::Served::Streamed(_) => unreachable!(),
+                }
+            };
+
+            assert_eq!(read().await, "nested content");
+            fs::write(temp.path().join("test_dir/file_in_dir.txt"), b"new").unwrap();
+            assert_eq!(read().await, "nested content", "kept while watched");
+
+            state.store.fail();
+            assert_eq!(read().await, "new");
+
+            fs::write(temp.path().join("test_dir/file_in_dir.txt"), b"newer").unwrap();
+            assert_eq!(read().await, "newer");
         }
 
         #[cfg(unix)]
