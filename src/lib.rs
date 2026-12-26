@@ -403,8 +403,7 @@ async fn receive_fs_events(
                     log::error!("watch receive error; the change feed stops: {e:?}");
                 }
 
-                state.store.invalidate_all();
-                state.store.feed().fail();
+                state.store.fail();
             }
         }
     }
@@ -1145,7 +1144,6 @@ mod tests {
             base_dir,
             utils::cache::Config {
                 time_to_live: std::time::Duration::from_mins(2),
-                time_to_idle: std::time::Duration::from_mins(2),
                 ..utils::cache::Config::default()
             },
         )
@@ -2090,7 +2088,6 @@ mod tests {
         fn setup_test_env_with_cache_config(
             base_dir: &std::path::Path,
             ttl_secs: u64,
-            idle_secs: u64,
         ) -> Arc<AppState> {
             // Create test files
             fs::create_dir(base_dir.join("test_dir")).unwrap();
@@ -2107,7 +2104,6 @@ mod tests {
                 base_dir,
                 utils::cache::Config {
                     time_to_live: Duration::from_secs(ttl_secs),
-                    time_to_idle: Duration::from_secs(idle_secs),
                     ..utils::cache::Config::default()
                 },
             )
@@ -2118,7 +2114,7 @@ mod tests {
         async fn test_cache_hit_miss_behavior() {
             let temp = tempfile::tempdir().unwrap();
             let temp_dir = temp.path();
-            let state = setup_test_env_with_cache_config(temp_dir, 30, 15);
+            let state = setup_test_env_with_cache_config(temp_dir, 30);
 
             let mut app = Router::new()
                 .route("/get_dir_info", axum::routing::get(get_dir_info_handler))
@@ -2172,7 +2168,7 @@ mod tests {
         async fn test_cache_different_paths() {
             let temp = tempfile::tempdir().unwrap();
             let temp_dir = temp.path();
-            let state = setup_test_env_with_cache_config(temp_dir, 30, 15);
+            let state = setup_test_env_with_cache_config(temp_dir, 30);
 
             // Create additional directories
             fs::create_dir(temp_dir.join("dir1")).unwrap();
@@ -2218,7 +2214,7 @@ mod tests {
         async fn test_file_cache() {
             let temp = tempfile::tempdir().unwrap();
             let temp_dir = temp.path();
-            let state = setup_test_env_with_cache_config(temp_dir, 30, 15);
+            let state = setup_test_env_with_cache_config(temp_dir, 30);
 
             let file_a = String::from("a.txt");
             let file_b = String::from("b.txt");
@@ -2291,7 +2287,7 @@ mod tests {
         async fn test_concurrent_cache_access_stress() {
             let temp = tempfile::tempdir().unwrap();
             let temp_dir = temp.path();
-            let state = setup_test_env_with_cache_config(temp_dir, 30, 15);
+            let state = setup_test_env_with_cache_config(temp_dir, 30);
 
             let app = Arc::new(
                 Router::new()
@@ -2376,7 +2372,7 @@ mod tests {
         async fn test_cache_invalidation_manual() {
             let temp = tempfile::tempdir().unwrap();
             let temp_dir = temp.path();
-            let state = setup_test_env_with_cache_config(temp_dir, 30, 15);
+            let state = setup_test_env_with_cache_config(temp_dir, 30);
 
             let path = canonical(&state, "test_dir");
 
@@ -2407,7 +2403,7 @@ mod tests {
         async fn test_cache_invalidation_after_file_modification() {
             let temp = tempfile::tempdir().unwrap();
             let temp_dir = temp.path();
-            let state = setup_test_env_with_cache_config(temp_dir, 30, 15);
+            let state = setup_test_env_with_cache_config(temp_dir, 30);
 
             let file_path = temp_dir.join("modifiable.txt");
             File::create(&file_path).unwrap().write_all(b"v1").unwrap();
@@ -2470,7 +2466,7 @@ mod tests {
         async fn test_cache_performance_improvement() {
             let temp = tempfile::tempdir().unwrap();
             let temp_dir = temp.path();
-            let state = setup_test_env_with_cache_config(temp_dir, 30, 15);
+            let state = setup_test_env_with_cache_config(temp_dir, 30);
 
             // Create a directory with many files to make operations slower
             let large_dir = temp_dir.join("large_dir");
@@ -2519,7 +2515,7 @@ mod tests {
         async fn test_cache_consistency_across_requests() {
             let temp = tempfile::tempdir().unwrap();
             let temp_dir = temp.path();
-            let state = setup_test_env_with_cache_config(temp_dir, 30, 15);
+            let state = setup_test_env_with_cache_config(temp_dir, 30);
 
             let app = Router::new()
                 .route("/get_dir_info", axum::routing::get(get_dir_info_handler))
@@ -2555,7 +2551,7 @@ mod tests {
         async fn test_cache_stats_accuracy() {
             let temp = tempfile::tempdir().unwrap();
             let temp_dir = temp.path();
-            let state = setup_test_env_with_cache_config(temp_dir, 30, 15);
+            let state = setup_test_env_with_cache_config(temp_dir, 30);
 
             // Create multiple test directories
             for i in 1..=3 {
@@ -3475,6 +3471,7 @@ mod tests {
 
             utils::cache::handle_fs_events(&events, &state.store).await;
 
+            assert!(!state.store.has_resolution("test_dir"));
             assert!(!state.store.has_directory(&root));
             assert!(!state.store.has_directory(&sub_dir));
             assert!(!state.store.has_content(&target));
@@ -4020,7 +4017,7 @@ mod tests {
             });
 
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-            state.store.feed().fail();
+            state.store.fail();
 
             let response = tokio::time::timeout(std::time::Duration::from_secs(5), waiting)
                 .await

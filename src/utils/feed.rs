@@ -154,18 +154,17 @@ impl Feed {
     }
 
     /// The watcher is running: from here on, every change it reports is
-    /// published.
+    /// published. Called once everything from before is dropped, which a client
+    /// that sees the feed answer relies on.
     pub fn go_live(&self) {
         self.live.store(true, Ordering::Release);
     }
 
-    /// The watcher failed or lost track of events, so the feed can no longer
-    /// vouch for anything. Held polls and every later one are refused, which
-    /// sends clients back to expiring on a timer.
+    /// The watcher failed, so the feed can no longer vouch for anything. Every
+    /// later poll is refused, which sends clients back to expiring on a timer,
+    /// and so are the held ones once the reset that follows wakes them.
     pub fn fail(&self) {
-        self.live.store(false, Ordering::Release);
-        let generation = self.begin();
-        self.publish_reset(generation);
+        self.live.store(false, Ordering::Relaxed);
     }
 
     /// Open a generation. Called before the batch's invalidations run, so that
