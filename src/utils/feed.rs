@@ -41,6 +41,8 @@
 //! [`Config::feed_hold`]: crate::utils::cache::Config::feed_hold
 
 use crate::generated::blorg_meta_flat as fb;
+#[cfg(test)]
+use crate::utils::interleave::{Shared, atomically, step};
 use bytes::Bytes;
 use std::collections::{HashMap, VecDeque};
 use tokio::sync::watch;
@@ -126,6 +128,8 @@ impl Feed {
     /// published. Called once everything from before is dropped, which a client
     /// that sees the feed answer relies on.
     pub fn go_live(&self) {
+        #[cfg(test)]
+        step(Shared::Published { moved: true });
         self.state.send_modify(|state| state.live = true);
     }
 
@@ -133,6 +137,8 @@ impl Feed {
     /// poll is refused from here on, the held ones too, which sends clients
     /// back to expiring on a timer. Opens a generation as [`Self::begin`] does.
     pub fn fail(&self) -> u64 {
+        #[cfg(test)]
+        step(Shared::Fail);
         let mut begun = 0;
         self.state.send_modify(|state| {
             state.live = false;
@@ -145,6 +151,8 @@ impl Feed {
     /// Open a generation. Called before the batch's invalidations run, so that
     /// a load started before this point is seen to have been overtaken.
     pub fn begin(&self) -> u64 {
+        #[cfg(test)]
+        step(Shared::Begin);
         let mut begun = 0;
         self.state.send_if_modified(|state| {
             state.begun += 1;
@@ -156,6 +164,8 @@ impl Feed {
 
     /// The generation a load starting now belongs to.
     pub fn current(&self) -> u64 {
+        #[cfg(test)]
+        step(Shared::Stamp);
         self.state.borrow().begun
     }
 
@@ -167,6 +177,10 @@ impl Feed {
     /// What is refused may be stale: it can answer the requests that waited
     /// for it, but no client may keep it.
     pub fn admit(&self, generation: u64, insert: impl FnOnce()) -> bool {
+        #[cfg(test)]
+        step(Shared::Admit);
+        #[cfg(test)]
+        let insert = || atomically(insert);
         let state = self.state.borrow();
         let current = state.begun == generation;
 
@@ -180,6 +194,8 @@ impl Feed {
 
     /// Record what a generation changed, and wake whoever is waiting on it.
     pub fn publish(&self, generation: u64, changes: Vec<(Box<str>, Kind)>) {
+        #[cfg(test)]
+        step(Shared::Published { moved: true });
         self.state.send_modify(|state| {
             state
                 .changes
@@ -201,6 +217,8 @@ impl Feed {
 
     /// Publish a generation that tells every client to start over.
     pub fn publish_reset(&self, generation: u64) {
+        #[cfg(test)]
+        step(Shared::Published { moved: true });
         self.state.send_modify(|state| {
             state.changes.clear();
             state.floor = generation;
