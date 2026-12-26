@@ -39,6 +39,11 @@ const BUCKETS: usize = 1 << 16;
 struct Options {
     address: String,
     target: String,
+    /// Ask for consecutive ranges of this many bytes, as a client reading a
+    /// large file does, rather than for the whole target each time.
+    range: Option<u64>,
+    /// Pick each range at random within the first so many bytes instead.
+    random: Option<u64>,
     connections: usize,
     duration: std::time::Duration,
     warmup: std::time::Duration,
@@ -49,6 +54,8 @@ impl Default for Options {
         Self {
             address: "127.0.0.1:8080".to_owned(),
             target: "/get_dir_info?path=".to_owned(),
+            range: None,
+            random: None,
             connections: 64,
             duration: std::time::Duration::from_secs(10),
             warmup: std::time::Duration::from_secs(2),
@@ -64,6 +71,8 @@ fn parse_options() -> Result<Options, String> {
         match flag.as_str() {
             "--address" => options.address = value_for(&flag, &mut args)?,
             "--target" => options.target = value_for(&flag, &mut args)?,
+            "--range" => options.range = Some(bytes_for(&flag, &mut args)?),
+            "--random" => options.random = Some(bytes_for(&flag, &mut args)?),
             "--connections" => {
                 options.connections = value_for(&flag, &mut args)?
                     .parse()
@@ -97,9 +106,17 @@ fn value_for(flag: &str, args: &mut impl Iterator<Item = String>) -> Result<Stri
     args.next().ok_or_else(|| format!("{flag} needs a value"))
 }
 
+fn bytes_for(flag: &str, args: &mut impl Iterator<Item = String>) -> Result<u64, String> {
+    value_for(flag, args)?
+        .parse()
+        .ok()
+        .filter(|bytes| *bytes > 0)
+        .ok_or_else(|| format!("bad {flag}"))
+}
+
 fn usage() -> String {
-    "usage: loadgen [--address HOST:PORT] [--target PATH] [--connections N] \
-     [--duration SECS] [--warmup SECS]"
+    "usage: loadgen [--address HOST:PORT] [--target PATH] [--range BYTES] \
+     [--random SPAN] [--connections N] [--duration SECS] [--warmup SECS]"
         .to_owned()
 }
 
@@ -125,8 +142,8 @@ impl Connection {
     }
 
     /// Send one request and consume its whole response. Returns the response
-    /// size in bytes.
-    async fn round_trip(&mut self, request: &[u8]) -> std::io::Result<usize> {
+    /// size in bytes, or `None` for a range past the end of the file.
+    async fn round_trip(&mut self, request: &[u8]) -> std::io::Result<Option<usize>> {
         self.stream.write_all(request).await?;
 
         let head = loop {
@@ -136,7 +153,9 @@ impl Connection {
             self.fill().await?;
         };
 
-        if !self.buffer.starts_with(b"HTTP/1.1 200") {
+        let past_end = self.buffer.starts_with(b"HTTP/1.1 416");
+
+        if !past_end && !self.buffer.starts_with(b"HTTP/1.1 20") {
             let status = String::from_utf8_lossy(&self.buffer[..head.min(64)]).into_owned();
             return Err(std::io::Error::other(format!(
                 "unexpected status: {status}"
@@ -153,7 +172,7 @@ impl Connection {
 
         self.buffer.drain(..total);
 
-        Ok(total)
+        Ok((!past_end).then_some(total))
     }
 
     /// Reads straight into `self.buffer`'s own spare capacity - no
@@ -255,9 +274,29 @@ impl Samples {
     }
 }
 
+fn request_for(host: &str, target: &str, range: Option<(u64, u64)>) -> Vec<u8> {
+    let range = range.map_or_else(String::new, |(first, bytes)| {
+        format!("Range: bytes={first}-{}\r\n", first + bytes - 1)
+    });
+
+    format!("GET {target} HTTP/1.1\r\nHost: {host}\r\nConnection: keep-alive\r\n{range}\r\n")
+        .into_bytes()
+}
+
+/// Xorshift: the same offsets every run, so two servers are asked the same.
+const fn next_random(state: &mut u64) -> u64 {
+    *state ^= *state << 13;
+    *state ^= *state >> 7;
+    *state ^= *state << 17;
+    *state
+}
+
 async fn drive(
     address: String,
-    request: Vec<u8>,
+    target: String,
+    range: Option<u64>,
+    random: Option<u64>,
+    seed: u64,
     record_from: std::time::Instant,
     stop_at: std::time::Instant,
 ) -> Samples {
@@ -272,11 +311,25 @@ async fn drive(
         }
     };
 
+    let mut request = request_for(&address, &target, range.map(|bytes| (0, bytes)));
+    let mut offset = 0;
+    let mut state = seed;
+
     while std::time::Instant::now() < stop_at {
+        if let Some(bytes) = range {
+            if let Some(span) = random {
+                offset = next_random(&mut state) % (span / bytes).max(1) * bytes;
+            }
+
+            request = request_for(&address, &target, Some((offset, bytes)));
+            offset += bytes;
+        }
+
         let started = std::time::Instant::now();
 
         match connection.round_trip(&request).await {
-            Ok(bytes) => {
+            Ok(None) => offset = 0,
+            Ok(Some(bytes)) => {
                 // Warmup requests still run; they just are not counted.
                 if started >= record_from {
                     samples.record(started.elapsed(), bytes);
@@ -311,13 +364,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
 
-    let host = options.address.clone();
-    let request = format!(
-        "GET {} HTTP/1.1\r\nHost: {host}\r\nConnection: keep-alive\r\n\r\n",
-        options.target
-    )
-    .into_bytes();
-
     println!(
         "load: {} connections against http://{}{} for {:?} (after {:?} warmup)",
         options.connections, options.address, options.target, options.duration, options.warmup
@@ -328,10 +374,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let stop_at = record_from + options.duration;
 
     let workers: Vec<_> = (0..options.connections)
-        .map(|_| {
+        .map(|connection| {
             tokio::spawn(drive(
                 options.address.clone(),
-                request.clone(),
+                options.target.clone(),
+                options.range,
+                options.random,
+                connection as u64 + 1,
                 record_from,
                 stop_at,
             ))
