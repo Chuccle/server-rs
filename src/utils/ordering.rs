@@ -227,6 +227,74 @@ fn no_order_of_two_requests_and_a_change_vouches_for_a_stale_answer() {
     }
 }
 
+#[cfg(unix)]
+fn found(server: &Server, asked: &str) -> (Option<(u64, String)>, Freshness) {
+    match block_on(server.store.entry_metadata(asked)) {
+        Ok((bytes, freshness)) => {
+            let entry = flatbuffers::root::<DirectoryEntryMetadata>(&bytes).unwrap();
+            let path = entry.path().unwrap_or(asked).to_owned();
+            (Some((entry.size(), path)), freshness)
+        }
+        Err(error) => {
+            assert_eq!(error, AppError::NotFound);
+            (None, Freshness::Vouched)
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn no_order_of_a_request_and_a_name_that_takes_over_vouches_for_the_wrong_one() {
+    for (moved, other) in [("DIR", "DIR/file"), ("dir/FILE", "dir/FILE")] {
+        for (before, comes) in [
+            (Before::Uncached, true),
+            (Before::Uncached, false),
+            (Before::Cached, true),
+            (Before::Cached, false),
+        ] {
+            explore(None, move || {
+                let server = Server::new(Before::Uncached, true);
+                let away = server.temporary.path().join("away");
+                std::fs::create_dir_all(away.join(other).parent().unwrap()).unwrap();
+                std::fs::write(away.join(other), b"other").unwrap();
+                let (outside, inside) = (away.join(moved), server.store.base().join(moved));
+                let other = Some((5, other.to_owned()));
+                let own = Some((0, "dir/file".to_owned()));
+                let (from, to, first, last) = if comes {
+                    (outside, inside.clone(), own, other)
+                } else {
+                    std::fs::rename(&outside, &inside).unwrap();
+                    (inside.clone(), outside, other, own)
+                };
+
+                if before == Before::Cached {
+                    assert_eq!(found(&server, "Dir/File"), (first, Freshness::Vouched));
+                }
+
+                let request = {
+                    let (server, last) = (server.clone(), last.clone());
+
+                    thread::spawn(move || {
+                        let published = server.published();
+                        let (answer, freshness) = found(&server, "Dir/File");
+                        assert!(
+                            freshness == Freshness::Unvouched || published == 0 || answer == last,
+                            "vouched for {answer:?} to a client that had applied {published}"
+                        );
+                    })
+                };
+
+                server
+                    .store
+                    .touch_disk(|| std::fs::rename(&from, &to).unwrap());
+                block_on(handle_fs_events(&[renamed(&inside)], &server.store));
+                request.join().unwrap();
+                assert_eq!(found(&server, "Dir/File"), (last, Freshness::Vouched));
+            });
+        }
+    }
+}
+
 /// Runs every order of a request and the watcher starting or failing, with a
 /// change just before that nothing reports. A client the feed answers must be
 /// given `generation`: later is after it failed, and earlier is before it
