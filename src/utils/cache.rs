@@ -41,16 +41,20 @@
 //! not the one the client asked by.
 
 use crate::error::AppError;
+#[cfg(all(test, feature = "loom"))]
+use crate::utils::explored::{self as sync, spawn_blocking};
 use crate::utils::feed::{Feed, Kind};
 use crate::utils::{flat, meta::RawMeta, path};
 use bytes::Bytes;
 use foldhash::fast::RandomState;
 use futures_util::future::join_all;
+#[cfg(not(all(test, feature = "loom")))]
 use quick_cache::sync;
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+#[cfg(not(all(test, feature = "loom")))]
 use tokio::task::spawn_blocking;
 
 /// Cache sizing.
@@ -909,6 +913,16 @@ impl Store {
         }
 
         *overtake = overtake.saturating_sub(1);
+    }
+
+    /// Runs `change`, to the files, as one step that nothing else that touches
+    /// the disk comes between.
+    #[cfg(feature = "loom")]
+    pub fn touch_disk(&self, change: impl FnOnce()) {
+        self.root
+            .walks
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        change();
     }
 
     /// Forget one directory's listing.

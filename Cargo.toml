@@ -30,6 +30,8 @@ must_use_candidate = "allow"
 [features]
 default = [ "logging" ]
 logging = ["dep:env_logger", "dep:dotenvy"]
+# Builds the tests in src/utils/ordering.rs, and nothing else differently.
+loom = ["dep:loom"]
 
 [dependencies]
 axum = "0.8.9"
@@ -58,6 +60,7 @@ tokio = { version = "1.52.3", features = [
 ] }
 notify = "9.0.0"
 quick_cache = "0.8.0"
+loom = { version = "0.7.3", features = ["futures"], optional = true }
 # Already in the tree via axum/hyper; subtree listings look up a batch of
 # directories at once, and a streamed file is a stream of its chunks.
 futures-util = { version = "0.3.34", default-features = false, features = ["alloc"] }

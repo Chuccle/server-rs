@@ -75,6 +75,14 @@ jobs:
           cargo test --features ${{ matrix.feature }} --verbose
         fi
 
+    - name: Every order of requests and changes
+      if: matrix.feature == 'logging'
+      env:
+        TMPDIR: /dev/shm
+      run: |
+        cargo test --release --features loom --lib ordering
+        cargo clippy --features loom --all-targets -- -D warnings
+
     - name: Clippy ${{ github.repository }}
       run: |
         if [ "${{ matrix.feature }}" = "no-default-features" ]; then

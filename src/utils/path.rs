@@ -6,8 +6,12 @@
 //! a warm request reach its payload without ever calling `canonicalize`.
 
 use crate::error::AppError;
+#[cfg(all(test, feature = "loom"))]
+use loom::sync::atomic::AtomicUsize;
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
+#[cfg(all(test, not(feature = "loom")))]
+use std::sync::atomic::AtomicUsize;
 
 /// Filesystem access stays beneath this opened export root even when a cached
 /// pathname is renamed or replaced. Canonicalisation selects an in-root name;
@@ -15,9 +19,10 @@ use std::path::{Path, PathBuf};
 pub(crate) struct Root {
     base: PathBuf,
     directory: cap_std::fs::Dir,
-    /// Accesses made through the root, retries included.
+    /// Times the disk was gone to, retries included. It also shows loom that
+    /// each is a step, and one that a change to the files does not commute with.
     #[cfg(test)]
-    pub(crate) walks: std::sync::atomic::AtomicUsize,
+    pub(crate) walks: AtomicUsize,
 }
 
 impl Root {
@@ -26,7 +31,7 @@ impl Root {
             base: base.to_path_buf(),
             directory: cap_std::fs::Dir::open_ambient_dir(base, cap_std::ambient_authority())?,
             #[cfg(test)]
-            walks: std::sync::atomic::AtomicUsize::new(0),
+            walks: AtomicUsize::new(0),
         })
     }
 
