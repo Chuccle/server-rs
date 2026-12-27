@@ -34,7 +34,7 @@ impl Root {
     }
 
     #[cfg(windows)]
-    pub(crate) fn spelling(&self, path: &Path) -> std::io::Result<PathBuf> {
+    pub(crate) fn spelling(&self, path: &Path) -> Result<PathBuf, AppError> {
         self.metadata(path)?;
 
         let canonical = if path.as_os_str().is_empty() {
@@ -46,12 +46,12 @@ impl Root {
         canonical
             .strip_prefix(&self.base)
             .map(Path::to_path_buf)
-            .map_err(|_| std::io::ErrorKind::NotFound.into())
+            .map_err(|_| AppError::NotFound)
     }
 
     #[cfg(not(windows))]
     #[allow(clippy::unused_self, clippy::unnecessary_wraps)]
-    pub(crate) fn spelling(&self, path: &Path) -> std::io::Result<PathBuf> {
+    pub(crate) fn spelling(&self, path: &Path) -> Result<PathBuf, AppError> {
         Ok(path.to_path_buf())
     }
 
@@ -59,7 +59,7 @@ impl Root {
         &self,
         path: &Path,
         operation: impl FnOnce(&cap_std::fs::Dir, &Path) -> std::io::Result<T>,
-    ) -> std::io::Result<T> {
+    ) -> Result<T, AppError> {
         #[cfg(test)]
         self.walks
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -68,16 +68,22 @@ impl Root {
 
         for name in path.parent().into_iter().flat_map(Path::components) {
             let directory = above.as_ref().unwrap_or(&self.directory);
-            above = Some(directory.open_dir_nofollow(name)?);
+            let opened = directory
+                .open_dir_nofollow(name)
+                .map_err(|error| match error.into() {
+                    AppError::NotFound => AppError::FolderNotFound,
+                    error => error,
+                })?;
+            above = Some(opened);
         }
 
-        operation(
+        Ok(operation(
             above.as_ref().unwrap_or(&self.directory),
             path.file_name().unwrap_or_else(|| ".".as_ref()).as_ref(),
-        )
+        )?)
     }
 
-    pub(crate) fn open(&self, path: &Path) -> std::io::Result<std::fs::File> {
+    pub(crate) fn open(&self, path: &Path) -> Result<std::fs::File, AppError> {
         self.walk(path, |directory, name| {
             let file = open_regular(directory, name)?;
 
@@ -130,15 +136,15 @@ impl Root {
         None
     }
 
-    pub(crate) fn open_dir(&self, path: &Path) -> std::io::Result<cap_std::fs::Dir> {
+    pub(crate) fn open_dir(&self, path: &Path) -> Result<cap_std::fs::Dir, AppError> {
         self.walk(path, |directory, name| directory.open_dir_nofollow(name))
     }
 
-    pub(crate) fn metadata(&self, path: &Path) -> std::io::Result<cap_std::fs::Metadata> {
+    pub(crate) fn metadata(&self, path: &Path) -> Result<cap_std::fs::Metadata, AppError> {
         let metadata = self.walk(path, |directory, name| directory.symlink_metadata(name))?;
 
         if is_link(&metadata) {
-            return Err(std::io::ErrorKind::NotFound.into());
+            return Err(AppError::NotFound);
         }
 
         Ok(metadata)
@@ -436,13 +442,13 @@ mod tests {
 
             let magic = format!("magic{}/file", outside.display());
 
-            for path in [
-                "absolute/file",
-                "relative/file",
-                "dir/file link",
-                &magic,
-                "within/file",
-                "hard",
+            for (path, missing) in [
+                ("absolute/file", AppError::FolderNotFound),
+                ("relative/file", AppError::FolderNotFound),
+                ("dir/file link", AppError::NotFound),
+                (&magic, AppError::FolderNotFound),
+                ("within/file", AppError::FolderNotFound),
+                ("hard", AppError::NotFound),
             ] {
                 assert!(std::fs::read_to_string(base.join(path)).is_ok());
                 let path = Path::new(path);
@@ -452,7 +458,7 @@ mod tests {
                     root.open(path).unwrap_err(),
                     root.metadata(path).unwrap_err(),
                 ] {
-                    assert_eq!(AppError::from(error), AppError::NotFound);
+                    assert_eq!(error, missing);
                 }
             }
         }
@@ -577,15 +583,15 @@ mod tests {
                         swap(second);
                         open_regular(directory, name).map(cap_std::fs::File::into_std)
                     });
-                    waited.push(opened.map(text).map_err(AppError::from));
+                    waited.push(opened.map(text));
                 }
             }
 
             let inside = || "inside".to_owned();
             assert_eq!(now, [None, Some(inside())].into());
             assert!(waited.contains(&Ok(inside())));
-            assert!(waited.contains(&Err(AppError::NotFound)));
-            waited.retain(|opened| ![Ok(inside()), Err(AppError::NotFound)].contains(opened));
+            assert!(waited.contains(&Err(AppError::FolderNotFound)));
+            waited.retain(|opened| ![Ok(inside()), Err(AppError::FolderNotFound)].contains(opened));
             assert_eq!(waited, []);
         }
     }
@@ -606,7 +612,7 @@ mod tests {
         let opened = opened
             .recv_timeout(std::time::Duration::from_secs(10))
             .expect("it waits for a writer");
-        assert_eq!(opened.unwrap_err().kind(), std::io::ErrorKind::NotFound);
+        assert_eq!(opened.unwrap_err(), AppError::NotFound);
     }
 
     #[test]

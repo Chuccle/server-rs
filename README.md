@@ -32,6 +32,10 @@ Links are not served, wherever they lead: a symlink, a junction on Windows, and 
 
 On Windows the handle stops the served directory being renamed or deleted while the server runs, and a scan in progress can stop a directory below it being renamed.
 
+## Missing paths
+
+A 404 carries `x-not-found: folder` when a folder on the way to the last name is missing, is a file or is a link that is not served. Without the header, only the last name is missing or not served.
+
 ## Names
 
 `GET /get_dir_entry_info` finds an entry in any case, comparing names as Windows does, and its `path` gives the spelling on disk when that differs from the one asked for. On Linux `/get_dir_info` and `/get_file` find only the spelling on disk. Of names in one directory that differ only in case, a listing has the first and leaves the others out.

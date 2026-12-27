@@ -916,13 +916,13 @@ mod tests {
             let found = entry(&store, asked).await.unwrap();
             assert_eq!(found, (5, Some(spelled.to_owned())), "{asked}");
         }
-        for asked in [
-            "média/sub/file.tx",
-            "média/su/file.txt",
-            "media/sub/file.txt",
+        for (asked, missing) in [
+            ("média/sub/file.tx", AppError::NotFound),
+            ("média/su/file.txt", AppError::FolderNotFound),
+            ("media/sub/file.txt", AppError::FolderNotFound),
         ] {
             let missed = entry(&store, asked).await;
-            assert_eq!(missed.unwrap_err(), AppError::NotFound, "{asked}");
+            assert_eq!(missed.unwrap_err(), missing, "{asked}");
         }
     }
 
