@@ -13,7 +13,7 @@ cargo clippy --locked --all-targets -- -D warnings
 ```
 
 - `build.rs` runs `flatc`, which must match the `flatbuffers` crate version. `tools/setup.sh` builds it from `buildtools/flatbuffers` and caches it. The script also works as the setup step of any hosted Linux environment.
-- CI (`.github/workflows/rust.yml`) tests three feature sets: no default features, `logging`, and `stats` (the default).
+- CI (`.github/workflows/rust.yml`) tests two feature sets: no default features, and `logging` (the default).
 - The Windows build cross-compiles from Linux, as CI's `windows` job does: `cargo build --release --locked --target x86_64-pc-windows-gnu`. This needs mingw-w64 (Debian/Ubuntu package `gcc-mingw-w64-x86-64`).
 - Containers often run as root, which ignores file permissions. `test_permission_denied` detects that and skips instead of failing.
 
@@ -23,11 +23,11 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo run --release -- <directory to serve>    # listens on $PORT (default 8080; anything but a port number is an error)
 ```
 
-Every open, stat and directory scan goes through a handle on the served directory, so nothing outside it can be reached, even through a cached resolution that outlived an ancestor since replaced by a symlink. A streamed file's headers and bytes come from the same open file. A symlink still works, absolute or not, when its target is inside the served directory. On Windows the handle stops the served directory being renamed or deleted while the server runs, and a scan in progress can stop a directory below it being renamed.
+Every open, stat and directory scan goes through a handle on the served directory, so nothing outside it can be reached, even through a path that has since had an ancestor replaced by a symlink. A streamed file's headers and bytes come from the same open file. A symlink still works, absolute or not, when its target is inside the served directory. On Windows the handle stops the served directory being renamed or deleted while the server runs, and a scan in progress can stop a directory below it being renamed.
 
 ## Change feed
 
-`GET /get_changes?epoch=E&since=G` reports every path the filesystem watcher saw change after generation `G`, as a `ChangeBatch`, and holds the request for up to 20 s while nothing has. A client that follows it can keep metadata until it is told the path changed, instead of expiring it on a timer. Each path appears once: under `created` or `removed` if whether it exists changed, so a rename reports both of its paths, and otherwise under `modified`. A batch with `reset` set means the client must drop everything: the server restarted, the client fell further behind than the server retains, or a file with more than one hard link was written, since the watcher names only one of them. The route answers 503 while the watcher is not running, after it reported an error, and always on Windows, where the watcher can lose events without reporting it, because a feed that may have missed events cannot promise that nothing changed. A watcher error also drops every cached resolution, listing and resident file.
+`GET /get_changes?epoch=E&since=G` reports every path the filesystem watcher saw change after generation `G`, as a `ChangeBatch`, and holds the request for up to 20 s while nothing has. A client that follows it can keep metadata until it is told the path changed, instead of expiring it on a timer. Each path appears once: under `created` or `removed` if whether it exists changed, so a rename reports both of its paths, and otherwise under `modified`. A batch with `reset` set means the client must drop everything: the server restarted, the client fell further behind than the server retains, or a file with more than one hard link was written, since the watcher names only one of them. The route answers 503 while the watcher is not running, after it reported an error, and always on Windows, where the watcher can lose events without reporting it, because a feed that may have missed events cannot promise that nothing changed. A watcher error also drops every cached listing and resident file.
 
 A metadata answer the feed cannot vouch for is marked `Cache-Control: no-store`. That covers a load that a batch of changes overtook, and any path that resolved through a symlink, since the watcher reports the target's path and not the one the client asked by. `src/utils/feed.rs` states the contract in full.
 

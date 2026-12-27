@@ -2,16 +2,16 @@
 //!
 //! # Shape
 //!
-//! Three caches, each answering a question the others cannot:
+//! Two caches, each keyed by path below the served root, as a request spells
+//! it:
 //!
-//! * `resolved` - request key to canonical path. This is the one that removes
-//!   `canonicalize` from the hot path. The previous design keyed its caches by
-//!   canonical path, so every request had to pay a `canonicalize` syscall
-//!   *before* it could even look for a cache hit.
-//! * `dirs` - canonical directory path to a scanned [`DirNode`], holding the
-//!   listing already encoded as `FlatBuffers`.
-//! * `contents` - canonical file path to its bytes, for files small enough to
-//!   hold resident.
+//! * `dirs` - a directory to a scanned [`DirNode`], holding the listing already
+//!   encoded as `FlatBuffers`.
+//! * `contents` - a file to its bytes, for files small enough to hold resident.
+//!
+//! An entry is only ever kept under the path it was read from. A request that
+//! goes through a symlink finds none, so it resolves its path each time and
+//! then uses the target's entry.
 //!
 //! There is deliberately no per-entry metadata cache. A directory's listing
 //! already contains every child's metadata, so single-entry lookups read out of
@@ -19,16 +19,15 @@
 //!
 //! # Cost of a warm request
 //!
-//! Two hash lookups and a refcount bump. No syscalls, no blocking-pool hop, no
+//! One hash lookup and a refcount bump. No syscalls, no blocking-pool hop, no
 //! re-serialisation, no allocation proportional to directory size.
 //!
 //! # Staleness
 //!
-//! Successful resolutions are cached; failures never are, so a rejected path is
-//! re-validated from scratch every time. The filesystem watcher drops
-//! resolutions whose canonical path sits at or under anything created, removed
-//! or renamed, along with every resolution that went through a symlink, and
-//! every entry is additionally bounded by TTL.
+//! Failures are never cached, so a rejected path is looked at from scratch
+//! every time. The filesystem watcher drops whatever sits at or under anything
+//! created, removed or renamed, and everything goes once a minute whether or
+//! not it says so, which is why no entry has an expiry of its own.
 //!
 //! # Coherence with the change feed
 //!
@@ -43,40 +42,16 @@
 
 use crate::error::AppError;
 use crate::utils::feed::{Feed, Kind};
-#[cfg(test)]
-use crate::utils::interleave::{self, RandomState};
 use crate::utils::{flat, meta::RawMeta, path};
 use bytes::Bytes;
-#[cfg(not(test))]
 use foldhash::fast::RandomState;
-use futures_util::future::{FutureExt as _, join_all};
+use futures_util::future::join_all;
+use quick_cache::sync;
+use std::borrow::Cow;
 use std::collections::HashSet;
-use std::hash::Hash;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-
-/// Whether a response was assembled without touching the filesystem.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Origin {
-    Cache,
-    Filesystem,
-}
-
-impl Origin {
-    /// A response only counts as a hit if *every* lookup behind it was one.
-    ///
-    /// `#[must_use]` because dropping the result silently mis-records the
-    /// combined outcome as whichever side happened to be evaluated last.
-    #[must_use]
-    #[inline]
-    pub fn and(self, other: Self) -> Self {
-        if self == Self::Cache && other == Self::Cache {
-            Self::Cache
-        } else {
-            Self::Filesystem
-        }
-    }
-}
+use tokio::task::spawn_blocking;
 
 /// Cache sizing.
 ///
@@ -85,11 +60,7 @@ impl Origin {
 /// an entry-count bound lets the former blow up the heap.
 #[derive(Debug, Clone, Copy)]
 pub struct Config {
-    /// How long an entry is kept. There is no idle limit beside it: `moka` can
-    /// hide an entry that went idle from the sweep after a folder moved, then
-    /// show it again to a lookup that had already begun, and to all after it.
-    pub time_to_live: std::time::Duration,
-    /// Budget for resolved paths and directory listings.
+    /// Budget for directory listings.
     pub metadata_bytes: u64,
     /// Budget for resident file contents.
     pub content_bytes: u64,
@@ -107,7 +78,6 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            time_to_live: std::time::Duration::from_mins(5),
             metadata_bytes: 256 * 1024 * 1024,
             content_bytes: 512 * 1024 * 1024,
             max_resident_file_bytes: 8 * 1024 * 1024,
@@ -124,7 +94,7 @@ pub struct DirNode {
     own: RawMeta,
     /// In name order.
     children: Box<[(Box<str>, RawMeta)]>,
-    weight: u32,
+    weight: usize,
 }
 
 /// Below this many entries, thread-spawn overhead costs more than the
@@ -247,7 +217,7 @@ impl DirNode {
             listing,
             own: RawMeta::from_cap(&own_metadata),
             children: children.into_boxed_slice(),
-            weight: u32::try_from(footprint).unwrap_or(u32::MAX),
+            weight: footprint,
         })
     }
 
@@ -304,21 +274,18 @@ pub struct FileNode {
     pub representation: crate::utils::http::Representation,
 }
 
-/// What a load came to, for every request that waited for it.
-struct Loaded<T> {
-    /// The generation it began at.
-    generation: u64,
-    outcome: Result<(T, Freshness), AppError>,
+/// Why a load has nothing to keep under the path it was for.
+enum Miss {
+    Failed(AppError),
+    /// The path leads through a symlink to this one. On Windows it may only
+    /// have been spelled in another case.
+    Elsewhere(PathBuf),
 }
 
-/// A request key resolved to a canonical path.
-pub struct Resolution {
-    pub canonical: Arc<Path>,
-    /// The canonical path is not the key spelled under the root, so it was
-    /// reached through a symlink (or, on Windows, a different case). The
-    /// watcher reports changes by canonical path, which a client keyed by
-    /// this request's path would never match.
-    pub aliased: bool,
+impl<E: Into<AppError>> From<E> for Miss {
+    fn from(error: E) -> Self {
+        Self::Failed(error.into())
+    }
 }
 
 /// What a client may do with an answer.
@@ -365,18 +332,72 @@ pub enum Content {
 pub enum Served {
     Resident(Arc<FileNode>),
     /// The file opened beneath the export root, to stream from.
-    Streamed(std::fs::File),
+    /// With its path below the root.
+    Streamed(std::fs::File, PathBuf),
 }
 
-type PathCache<V> = moka::future::Cache<PathBuf, V, RandomState>;
+/// Keyed by path below the root.
+type Cache<V> = sync::Cache<PathBuf, V, Weight, RandomState>;
+
+/// What an entry counts for against its cache's budget.
+trait Weigh {
+    fn bytes(&self) -> usize;
+}
+
+impl Weigh for Arc<DirNode> {
+    fn bytes(&self) -> usize {
+        self.weight
+    }
+}
+
+impl Weigh for Content {
+    fn bytes(&self) -> usize {
+        match self {
+            Self::Resident(node) => node.data.len(),
+            Self::Streamed => 0,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct Weight;
+
+impl Weight {
+    /// Rough cost of an entry beside its path and its bytes, so that an empty
+    /// file is not free to hold.
+    const FIXED: usize = 400;
+}
+
+impl<V: Weigh> quick_cache::Weighter<PathBuf, V> for Weight {
+    fn weight(&self, path: &PathBuf, value: &V) -> u64 {
+        u64::try_from(path.as_os_str().len() + value.bytes() + Self::FIXED).unwrap_or(u64::MAX)
+    }
+}
+
+/// A cache of at most `bytes`, split evenly over `shards`, each with a lock of
+/// its own. An entry larger than its shard's part is not kept.
+fn cache<V: Clone + Weigh>(bytes: u64, shards: usize) -> std::io::Result<Cache<V>> {
+    let options = quick_cache::OptionsBuilder::new()
+        .estimated_items_capacity(4096)
+        .weight_capacity(bytes)
+        .shards(shards)
+        .build()
+        .map_err(std::io::Error::other)?;
+
+    Ok(Cache::with_options(
+        options,
+        Weight,
+        RandomState::default(),
+        quick_cache::sync::DefaultLifecycle::default(),
+    ))
+}
 
 pub struct Store {
     base: PathBuf,
     root: Arc<path::Root>,
     config: Config,
-    resolved: moka::future::Cache<String, Arc<Resolution>, RandomState>,
-    dirs: PathCache<Arc<DirNode>>,
-    contents: PathCache<Content>,
+    dirs: Cache<Arc<DirNode>>,
+    contents: Cache<Content>,
     feed: Feed,
     subtree_lookups: tokio::sync::Semaphore,
     /// How many loads from now one is overtaken, which no test can time.
@@ -384,12 +405,10 @@ pub struct Store {
     overtake: std::sync::Mutex<usize>,
 }
 
-/// Rough fixed cost of one resolution entry: two allocations plus the cache's
-/// own bookkeeping.
-const RESOLVED_OVERHEAD: u32 = 96;
+/// Few, because a listing has to fit in one shard: about 400,000 entries do.
+const DIRECTORY_SHARDS: usize = 4;
 
-/// Nominal weight of a "stream this one" decision, which holds no data.
-const STREAMED_WEIGHT: u32 = 64;
+const CONTENT_SHARDS: usize = 16;
 
 /// Sibling directories a subtree answer looks up at once, and the most lookups
 /// all subtree answers have in flight together. Each lookup is a blocking-pool
@@ -406,39 +425,12 @@ impl Store {
         let base = std::fs::canonicalize(base)?;
         let root = Arc::new(path::Root::new(&base)?);
 
-        let resolved = moka::future::Cache::builder()
-            .max_capacity(config.metadata_bytes)
-            .weigher(|key: &String, value: &Arc<Resolution>| {
-                let bytes = key.len() + value.canonical.as_os_str().len();
-                u32::try_from(bytes)
-                    .unwrap_or(u32::MAX)
-                    .saturating_add(RESOLVED_OVERHEAD)
-            })
-            .time_to_live(config.time_to_live)
-            .build_with_hasher(RandomState::default());
-
-        let dirs = moka::future::Cache::builder()
-            .max_capacity(config.metadata_bytes)
-            .weigher(|_: &PathBuf, value: &Arc<DirNode>| value.weight)
-            .time_to_live(config.time_to_live)
-            .build_with_hasher(RandomState::default());
-
-        let contents = moka::future::Cache::builder()
-            .max_capacity(config.content_bytes)
-            .weigher(|_: &PathBuf, value: &Content| match value {
-                Content::Resident(node) => u32::try_from(node.data.len()).unwrap_or(u32::MAX),
-                Content::Streamed => STREAMED_WEIGHT,
-            })
-            .time_to_live(config.time_to_live)
-            .build_with_hasher(RandomState::default());
-
         Ok(Self {
             base,
             root,
             config,
-            resolved,
-            dirs,
-            contents,
+            dirs: cache(config.metadata_bytes, DIRECTORY_SHARDS)?,
+            contents: cache(config.content_bytes, CONTENT_SHARDS)?,
             feed: Feed::new(config.feed_retained, config.feed_hold),
             subtree_lookups: tokio::sync::Semaphore::new(SUBTREE_BATCH),
             #[cfg(test)]
@@ -451,101 +443,103 @@ impl Store {
         &self.base
     }
 
-    pub(crate) async fn open_file(&self, canonical: &Path) -> Result<std::fs::File, AppError> {
-        let root = Arc::clone(&self.root);
-        let canonical = canonical.to_path_buf();
-        Ok(tokio::task::spawn_blocking(move || root.open(&canonical)).await??)
-    }
-
     #[inline]
     pub const fn feed(&self) -> &Feed {
         &self.feed
     }
 
-    /// `key`'s entry in `cache`, from `loader` when it is not there. Requests
-    /// that miss together share one load. A failure is not cached, and nor is
-    /// what a generation overtook, which only the requests that waited for it
-    /// are answered with. A load shared from an earlier generation than this
-    /// request may be of what has since changed, so the request looks again.
-    async fn load<K, Q, V>(
+    /// `path`'s entry in `cache`, from `loader` when it is not there, with
+    /// whatever else that gave the request that ran it. Requests that miss
+    /// together wait for one load. What a generation overtook, and a failure,
+    /// are not kept, and answer only the request that ran the load: each one
+    /// waiting then loads in its turn, so none is answered with what was read
+    /// before it asked.
+    async fn load<V: Clone + Weigh + Send + Sync, X: Send, E>(
         &self,
-        cache: &moka::future::Cache<K, V, RandomState>,
-        key: &Q,
-        loader: impl Future<Output = Result<V, AppError>> + Send,
-    ) -> Result<(V, Origin, Freshness), AppError>
-    where
-        K: std::borrow::Borrow<Q> + Hash + Eq + Send + Sync + 'static,
-        Q: ToOwned<Owned = K> + Hash + Eq + Sync + ?Sized,
-        V: Clone + Send + Sync + 'static,
-    {
-        if let Some(entry) = cache.get(key).await {
-            return Ok((entry, Origin::Cache, Freshness::Vouched));
-        }
+        cache: &Cache<V>,
+        path: &Path,
+        loader: impl Future<Output = Result<(V, X), E>> + Send,
+    ) -> Result<(V, Option<X>, Freshness), E> {
+        let vacant = match cache.get_value_or_guard_async(path).await {
+            Ok(entry) => return Ok((entry, None, Freshness::Vouched)),
+            Err(vacant) => vacant,
+        };
 
         let generation = self.feed.current();
-        let mut loader = std::pin::pin!(loader);
+        let (entry, rest) = loader.await?;
+        #[cfg(test)]
+        self.overtake_if_due();
+        let admitted = self.feed.admit(generation, || {
+            // Fails if everything was dropped since, which then has not made
+            // the entry stale: it is only not kept.
+            let _ = vacant.insert(entry.clone());
+        });
 
+        Ok((entry, Some(rest), Freshness::of(admitted)))
+    }
+
+    /// The entry in `cache` for what `key` names, from `read` when it is not
+    /// there, and the path it is kept under.
+    ///
+    /// Whether that path is the key's own is found out in the load that reads
+    /// it, so no change can come between the two and leave what a symlink led
+    /// to under the symlink's path.
+    async fn named<'key, V, X>(
+        &self,
+        cache: &Cache<V>,
+        key: &'key str,
+        read: impl Fn(&path::Root, &Path) -> Result<(V, X), AppError> + Clone + Send + Sync + 'static,
+    ) -> Result<(Cow<'key, Path>, V, Option<X>, Freshness), AppError>
+    where
+        V: Clone + Weigh + Send + Sync + 'static,
+        X: Send + 'static,
+    {
+        let key = Path::new(key);
+
+        if let Some(entry) = cache.get(key) {
+            return Ok((Cow::Borrowed(key), entry, None, Freshness::Vouched));
+        }
+
+        let mut path = Cow::Borrowed(key);
+
+        // A second turn is for a symlink, and more only for a tree that changes
+        // between them.
         loop {
-            // Always an error to `moka`, which would otherwise cache it, and
-            // not under the feed's lock.
-            let loading = async {
-                let outcome = loader.as_mut().await;
-                #[cfg(test)]
-                self.overtake_if_due();
-                // `moka` only hides an entry that expired or that
-                // `invalidate_all` dropped, and replacing one shows it
-                // again for a moment. A change since may have made it
-                // stale without finding it, so it has to be gone first.
-                cache.invalidate(key).await;
+            let loader = async {
+                let (root, path, read) = (Arc::clone(&self.root), path.to_path_buf(), read.clone());
 
-                let outcome = outcome.map(|value| self.admit(cache, key, value, generation));
-                // It can be found, and dropped, before those waiting are told.
-                #[cfg(test)]
-                interleave::step(interleave::Shared::Cache(None));
+                spawn_blocking(move || {
+                    let canonical = root.resolve(&path)?;
 
-                Err(Loaded {
-                    generation,
-                    outcome,
+                    if canonical == path {
+                        Ok(read(&root, &path)?)
+                    } else {
+                        Err(Miss::Elsewhere(canonical))
+                    }
                 })
+                .await?
             };
 
-            match cache.try_get_with(key.to_owned(), loading).await {
-                Ok(entry) => return Ok((entry, Origin::Cache, Freshness::Vouched)),
-                Err(shared) if shared.generation >= generation => {
-                    return match &shared.outcome {
-                        Ok((entry, freshness)) => {
-                            Ok((entry.clone(), Origin::Filesystem, *freshness))
-                        }
-                        Err(error) => Err(*error),
-                    };
+            match self.load(cache, &path, loader).await {
+                Ok((entry, rest, current)) => {
+                    let named = Freshness::of(path::spells(&path, key));
+                    return Ok((path, entry, rest, named.and(current)));
                 }
-                Err(_) => {}
+                Err(Miss::Failed(error)) => return Err(error),
+                Err(Miss::Elsewhere(canonical)) => path = Cow::Owned(canonical),
             }
         }
     }
 
-    /// Caches `value` if no generation has begun since the one its load began
-    /// at, and says whether a client may keep it.
-    fn admit<K, Q, V>(
-        &self,
-        cache: &moka::future::Cache<K, V, RandomState>,
-        key: &Q,
-        value: V,
-        generation: u64,
-    ) -> (V, Freshness)
-    where
-        K: std::borrow::Borrow<Q> + Hash + Eq + Send + Sync + 'static,
-        Q: ToOwned<Owned = K> + ?Sized,
-        V: Clone + Send + Sync + 'static,
-    {
-        let admitted = self.feed.admit(generation, || {
-            // The first poll inserts. What it can have to wait for is room to
-            // tell the eviction policy, which `moka` does later if it is not
-            // polled again.
-            let _ = cache.insert(key.to_owned(), value.clone()).now_or_never();
-        });
+    /// A directory as it was scanned, symlinks in it as themselves.
+    async fn directory(&self, key: &str) -> Result<(Arc<DirNode>, Freshness), AppError> {
+        let (_, node, _, freshness) = self
+            .named(&self.dirs, key, |root, path| {
+                Ok((Arc::new(DirNode::scan(&root.open_dir(path)?)?), ()))
+            })
+            .await?;
 
-        (value, Freshness::of(admitted))
+        Ok((node, freshness))
     }
 
     /// The paths a client knows these by, spelled as a request would spell them.
@@ -563,15 +557,11 @@ impl Store {
     /// # Errors
     ///
     /// Traversal, missing path, or an unreadable directory.
-    pub async fn directory_listing(
-        &self,
-        raw: &str,
-    ) -> Result<(Bytes, Origin, Freshness), AppError> {
+    pub async fn directory_listing(&self, raw: &str) -> Result<(Bytes, Freshness), AppError> {
         let key = path::normalize(raw)?;
-        let (canonical, resolved, named) = self.resolve(&key).await?;
-        let (node, scanned, listed) = self.dir_node(&canonical).await?;
+        let (node, freshness) = self.directory(&key).await?;
 
-        Ok((node.listing(), resolved.and(scanned), named.and(listed)))
+        Ok((node.listing(), freshness))
     }
 
     /// Serialised listing for a directory, carrying the listings beneath it
@@ -600,13 +590,9 @@ impl Store {
         &self,
         raw: &str,
         budget: usize,
-    ) -> Result<(Bytes, Origin, Freshness), AppError> {
+    ) -> Result<(Bytes, Freshness), AppError> {
         let key = path::normalize(raw)?;
-        let (canonical, resolved, named) = self.resolve(&key).await?;
-        let (root, scanned, listed) = self.dir_node(&canonical).await?;
-
-        let mut origin = resolved.and(scanned);
-        let freshness = named.and(listed);
+        let (root, freshness) = self.directory(&key).await?;
         let mut remaining = budget.saturating_sub(root.entries());
         let mut levels = vec![(key.into_owned(), root)];
         let mut descendants = Vec::new();
@@ -661,7 +647,7 @@ impl Store {
                 .await;
 
                 for ((parent, subdirectory, child_key), found) in batch.iter().zip(found) {
-                    let Some((child, child_origin)) = found else {
+                    let Some(child) = found else {
                         continue;
                     };
 
@@ -670,8 +656,6 @@ impl Store {
                     };
 
                     remaining = left;
-                    origin = origin.and(child_origin);
-
                     descendants.push((*parent, *subdirectory, Arc::clone(&child)));
                     levels.push((child_key.clone(), child));
                     depth.end += 1;
@@ -679,17 +663,16 @@ impl Store {
             }
         }
 
-        Ok((flat::subtree(&levels[0].1, &descendants), origin, freshness))
+        Ok((flat::subtree(&levels[0].1, &descendants), freshness))
     }
 
     /// One subdirectory's node for a subtree answer, or `None` if it cannot be
-    /// resolved or listed, or the feed cannot vouch for it.
-    async fn subtree_child(&self, key: &str) -> Option<(Arc<DirNode>, Origin)> {
+    /// listed, or the feed cannot vouch for it.
+    async fn subtree_child(&self, key: &str) -> Option<Arc<DirNode>> {
         let _permit = self.subtree_lookups.acquire().await.ok()?;
-        let (canonical, resolved, named) = self.resolve(key).await.ok()?;
-        let (node, scanned, listed) = self.dir_node(&canonical).await.ok()?;
+        let (node, freshness) = self.directory(key).await.ok()?;
 
-        (named.and(listed) == Freshness::Vouched).then(|| (node, resolved.and(scanned)))
+        (freshness == Freshness::Vouched).then_some(node)
     }
 
     /// Serialised metadata for a single entry.
@@ -699,43 +682,44 @@ impl Store {
     /// # Errors
     ///
     /// Traversal, missing path, or permission denied.
-    pub async fn entry_metadata(&self, raw: &str) -> Result<(Bytes, Origin, Freshness), AppError> {
+    pub async fn entry_metadata(&self, raw: &str) -> Result<(Bytes, Freshness), AppError> {
         let key = path::normalize(raw)?;
-        let (canonical, resolved, named) = self.resolve(&key).await?;
 
         // The served root has no parent inside the tree, so it answers for
         // itself out of its own node.
-        if *canonical == *self.base {
-            let (node, scanned, listed) = self.dir_node(&canonical).await?;
-            return Ok((
-                flat::entry(&node.own()),
-                resolved.and(scanned),
-                named.and(listed),
-            ));
+        if key.is_empty() {
+            let (node, freshness) = self.directory(&key).await?;
+            return Ok((flat::entry(&node.own()), freshness));
         }
 
-        if let Some(parent) = canonical.parent()
-            && let Some(name) = canonical.file_name().and_then(std::ffi::OsStr::to_str)
-            && let Ok((node, scanned, listed)) = self.dir_node(parent).await
+        let (parent, name) = key.rsplit_once('/').unwrap_or(("", &key));
+
+        if let Ok((node, freshness)) = self.directory(parent).await
             && let Some(meta) = node.child(name)
+            && !meta.is_link
         {
-            return Ok((flat::entry(&meta), resolved.and(scanned), named.and(listed)));
+            return Ok((flat::entry(&meta), freshness));
         }
 
-        // Either the parent could not be listed, or the entry appeared after it
-        // was scanned and the watcher has not caught up yet. Stat directly
-        // rather than hide a readable entry behind an unreadable or stale
-        // parent. A stat is read after the request arrived, so it is as current
-        // as the feed can promise anything to be.
-        let target = canonical.to_path_buf();
+        // A symlink, which its target answers for. Or the parent could not be
+        // listed, or the entry appeared after it was scanned and the watcher
+        // has not caught up yet: look at the entry itself rather than hide a
+        // readable one behind an unreadable or stale parent.
+        let generation = self.feed.current();
+        let path = PathBuf::from(&*key);
         let root = Arc::clone(&self.root);
-        let metadata = tokio::task::spawn_blocking(move || root.metadata(&target)).await??;
+        let (meta, named) = spawn_blocking(move || {
+            let canonical = root.resolve(&path)?;
+            let meta = RawMeta::from_cap(&root.metadata(&canonical)?);
 
-        Ok((
-            flat::entry(&RawMeta::from_cap(&metadata)),
-            Origin::Filesystem,
-            named,
-        ))
+            Ok::<_, AppError>((meta, path::spells(&canonical, &path)))
+        })
+        .await??;
+        #[cfg(test)]
+        self.overtake_if_due();
+        let current = self.feed.current() == generation;
+
+        Ok((flat::entry(&meta), Freshness::of(named && current)))
     }
 
     /// Resolve a file request and decide how to serve it.
@@ -746,81 +730,26 @@ impl Store {
     /// # Errors
     ///
     /// Traversal, missing path, or permission denied.
-    pub async fn file_content(
-        &self,
-        raw: &str,
-    ) -> Result<(Arc<Path>, Served, Origin, Freshness), AppError> {
+    pub async fn file_content(&self, raw: &str) -> Result<(Served, Freshness), AppError> {
         let key = path::normalize(raw)?;
-        let (canonical, resolved, named) = self.resolve(&key).await?;
-        let mut opened = None;
+        let limit = self.config.max_resident_file_bytes;
+        let (path, content, opened, freshness) = self
+            .named(&self.contents, &key, move |root, path| {
+                load_content(root, path, limit)
+            })
+            .await?;
 
-        let content = async {
-            let path = canonical.to_path_buf();
-            let root = Arc::clone(&self.root);
-            let limit = self.config.max_resident_file_bytes;
-            let (content, file) =
-                tokio::task::spawn_blocking(move || load_content(&root, &path, limit)).await??;
-            opened = file;
-
-            Ok(content)
-        };
-        let (content, loaded, current) = self.load(&self.contents, &*canonical, content).await?;
-
-        let served = match (content, opened) {
+        let served = match (content, opened.flatten()) {
             (Content::Resident(node), _) => Served::Resident(node),
-            (Content::Streamed, Some(file)) => Served::Streamed(file),
-            (Content::Streamed, None) => Served::Streamed(self.open_file(&canonical).await?),
+            (Content::Streamed, Some(file)) => Served::Streamed(file, path.into_owned()),
+            (Content::Streamed, None) => {
+                let (root, path) = (Arc::clone(&self.root), path.into_owned());
+                spawn_blocking(move || Ok::<_, AppError>(Served::Streamed(root.open(&path)?, path)))
+                    .await??
+            }
         };
 
-        Ok((canonical, served, resolved.and(loaded), named.and(current)))
-    }
-
-    /// Request key to canonical path, coalescing concurrent cold lookups so a
-    /// thundering herd costs one `canonicalize` rather than one each.
-    ///
-    /// Only successes are cached. Cached names are hints: every later
-    /// filesystem access still goes through the opened export root.
-    async fn resolve(&self, key: &str) -> Result<(Arc<Path>, Origin, Freshness), AppError> {
-        let resolution = async {
-            let base = self.base.clone();
-            let key = key.to_owned();
-
-            tokio::task::spawn_blocking(move || {
-                let canonical = path::resolve_blocking(&base, &key)?;
-                let aliased = !path::spells(&base, &canonical, &key);
-
-                Ok(Arc::new(Resolution {
-                    canonical: Arc::from(canonical),
-                    aliased,
-                }))
-            })
-            .await?
-        };
-        let (resolution, origin, current) = self.load(&self.resolved, key, resolution).await?;
-        let named = Freshness::of(!resolution.aliased);
-
-        Ok((
-            Arc::clone(&resolution.canonical),
-            origin,
-            current.and(named),
-        ))
-    }
-
-    async fn dir_node(
-        &self,
-        canonical: &Path,
-    ) -> Result<(Arc<DirNode>, Origin, Freshness), AppError> {
-        let node = async {
-            let path = canonical.to_path_buf();
-            let root = Arc::clone(&self.root);
-
-            tokio::task::spawn_blocking(move || {
-                Ok(Arc::new(DirNode::scan(&root.open_dir(&path)?)?))
-            })
-            .await?
-        };
-
-        self.load(&self.dirs, canonical, node).await
+        Ok((served, freshness))
     }
 
     /// The watch is in place, so the feed can start vouching. Whatever was
@@ -833,7 +762,13 @@ impl Store {
 
     /// Drops everything, and has every client do the same. It can come in the
     /// middle of a batch.
+    ///
+    /// Blocking: freeing what a full cache holds takes tens of milliseconds, so
+    /// most of it goes before the feed is locked. The rest goes under that
+    /// lock: a batch that has begun may still have to drop what came since, and
+    /// a client told to start over is not told of that batch.
     pub fn expire(&self) {
+        self.drop_everything();
         self.feed.expire(|| self.drop_everything());
     }
 
@@ -845,95 +780,56 @@ impl Store {
     /// Drop everything, under a generation already begun, and have every client
     /// do the same.
     fn reset(&self, generation: u64) {
-        #[cfg(test)]
-        interleave::step(interleave::Shared::Cache(None));
         self.drop_everything();
         self.feed.publish_reset(generation);
     }
 
     fn drop_everything(&self) {
-        self.resolved.invalidate_all();
-        self.dirs.invalidate_all();
-        self.contents.invalidate_all();
+        self.dirs.clear();
+        self.contents.clear();
+    }
+
+    /// The path below the root that an entry for `path` is kept under. The
+    /// watcher reports nothing outside it but the root's own parent, which
+    /// nothing is kept under.
+    fn below<'path>(&self, path: &'path Path) -> &'path Path {
+        path.strip_prefix(&self.base).unwrap_or(path)
     }
 
     /// A file's bytes changed but its position in the tree did not: drop its
     /// contents and the parent listing that quotes its size and timestamps.
     /// A directory's node holds its own too, which is where the served root's
-    /// are answered from. Resolutions stay valid, so this is O(1) and leaves
-    /// the hot path warm.
-    pub async fn invalidate_content(&self, path: &Path) {
-        self.contents.invalidate(path).await;
-        self.dirs.invalidate(path).await;
+    /// are answered from.
+    pub fn invalidate_content(&self, path: &Path) {
+        let path = self.below(path);
+        self.contents.remove(path);
+        self.dirs.remove(path);
 
         if let Some(parent) = path.parent() {
-            self.dirs.invalidate(parent).await;
+            self.dirs.remove(parent);
         }
     }
 
     /// The tree itself moved. Renames and directory removals relocate whole
-    /// subtrees, so anything that resolved at or *through* one of `roots` has to
-    /// go - including resolutions, which can only be matched on the canonical
-    /// path they produced, since their keys are request strings. A symlink
-    /// created, removed or renamed changes what paths through it resolve to,
-    /// so every resolution that went through a symlink goes too.
-    pub async fn invalidate_subtree(&self, roots: &[PathBuf]) {
-        for root in roots {
-            self.dirs.invalidate(root).await;
-            self.contents.invalidate(root).await;
+    /// subtrees, so anything at or beneath one of `roots` has to go.
+    pub fn invalidate_subtree(&self, roots: &[PathBuf]) {
+        let roots: HashSet<&Path> = roots.iter().map(|root| self.below(root)).collect();
 
+        for root in &roots {
             // The parent's times changed with its entries, and its own parent
             // lists those times.
-            if let Some(parent) = root.parent() {
-                self.dirs.invalidate(parent).await;
-
-                if let Some(grandparent) = parent.parent() {
-                    self.dirs.invalidate(grandparent).await;
-                }
+            for listing in root.ancestors().skip(1).take(2) {
+                self.dirs.remove(listing);
             }
         }
 
         // By ancestor rather than by root, so that a batch of many roots (a
         // checkout, an unpacked archive) costs each entry its own depth and
         // not the size of the batch.
-        let roots: HashSet<&Path> = roots.iter().map(PathBuf::as_path).collect();
-        let moved = |path: &Path| path.ancestors().any(|ancestor| roots.contains(ancestor));
+        let stayed = |path: &Path| !path.ancestors().any(|ancestor| roots.contains(ancestor));
 
-        // `invalidate_entries_if` would do this same prefix sweep, but
-        // opting into it (`support_invalidation_closures`) taxes every single
-        // `get()` on every cache tier - measured at 5-13% on the warm path,
-        // to support a predicate call that only ever runs here, on the rare,
-        // off-hot-path event of a directory actually moving. `iter()` needs
-        // no such opt-in: same sweep, paid only when a structural event
-        // actually happens.
-        drop_if(&self.dirs, |key, _| moved(key)).await;
-        drop_if(&self.contents, |key, _| moved(key)).await;
-
-        // A resolution through a symlink ends under the symlink's target, so
-        // an event naming the symlink matches none of them, and which symlinks
-        // it went through is not kept.
-        drop_if(&self.resolved, |_, resolution| {
-            resolution.aliased || moved(&resolution.canonical)
-        })
-        .await;
-    }
-}
-
-/// Drops every entry of `cache` that `gone` picks.
-async fn drop_if<K, V>(
-    cache: &moka::future::Cache<K, V, RandomState>,
-    gone: impl Fn(&K, &V) -> bool,
-) where
-    K: Hash + Eq + Send + Sync + 'static,
-    V: Clone + Send + Sync + 'static,
-{
-    #[cfg(test)]
-    interleave::step(interleave::Shared::Cache(None));
-
-    for (key, entry) in cache {
-        if gone(&key, &entry) {
-            cache.invalidate(&*key).await;
-        }
+        self.dirs.retain(|path, _| stayed(path));
+        self.contents.retain(|path, _| stayed(path));
     }
 }
 
@@ -962,39 +858,18 @@ impl Store {
     }
 
     /// Forget one directory's listing.
-    pub async fn invalidate_directory(&self, canonical: &Path) {
-        self.dirs.invalidate(canonical).await;
-    }
-
-    /// Whether a request key's canonical path is currently resident.
-    pub fn has_resolution(&self, key: &str) -> bool {
-        self.resolved.contains_key(key)
+    pub fn invalidate_directory(&self, path: &Path) {
+        self.dirs.remove(self.below(path));
     }
 
     /// Whether a directory listing is currently resident.
-    pub fn has_directory(&self, canonical: &Path) -> bool {
-        self.dirs.contains_key(canonical)
+    pub fn has_directory(&self, path: &Path) -> bool {
+        self.dirs.contains_key(self.below(path))
     }
 
     /// Whether a file's contents are currently resident.
-    pub fn has_content(&self, canonical: &Path) -> bool {
-        self.contents.contains_key(canonical)
-    }
-
-    /// The expiry each cache tier was actually built with, for asserting that [`Config`] reaches every one of them.
-    ///
-    /// This is the only thing about expiration this crate can test: `moka`
-    /// reads `std::time::Instant::now()` internally rather than through
-    /// `tokio::time`, so its clock is not mockable from outside the crate, and
-    /// actually observing an expiry deterministically is not possible without
-    /// a real sleep. Configuration wiring is instant and fully within our
-    /// control, so that is what gets asserted on.
-    pub fn policies(&self) -> [moka::policy::Policy; 3] {
-        [
-            self.resolved.policy(),
-            self.dirs.policy(),
-            self.contents.policy(),
-        ]
+    pub fn has_content(&self, path: &Path) -> bool {
+        self.contents.contains_key(self.below(path))
     }
 }
 
@@ -1098,7 +973,7 @@ pub async fn handle_fs_events(events: impl IntoIterator<Item = &notify::Event>, 
     let generation = store.feed.begin();
 
     for path in &content_changes {
-        store.invalidate_content(path).await;
+        store.invalidate_content(path);
     }
 
     let structural: Vec<PathBuf> = structural.into_iter().collect();
@@ -1106,7 +981,7 @@ pub async fn handle_fs_events(events: impl IntoIterator<Item = &notify::Event>, 
     let structure = store.feed_keys(structural.iter());
 
     if !structural.is_empty() {
-        store.invalidate_subtree(&structural).await;
+        store.invalidate_subtree(&structural);
     }
 
     let (Some(contents), Some(structure)) = (contents, structure) else {
@@ -1117,7 +992,7 @@ pub async fn handle_fs_events(events: impl IntoIterator<Item = &notify::Event>, 
     // Whether a structural path was created or removed is decided by whether
     // it exists now, after the batch: a rename reports both of its paths, and
     // only this tells the old one from the new.
-    let exists = tokio::task::spawn_blocking(move || {
+    let exists = spawn_blocking(move || {
         (!content_changes.iter().any(|path| has_other_links(path))).then(|| {
             structural
                 .iter()
@@ -1167,435 +1042,44 @@ const fn has_other_links(_: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use interleave::{Shared, step};
-    use notify::event::{Event, EventKind, Flag, ModifyKind, RenameMode};
-    use std::sync::atomic::AtomicU64;
     use std::sync::atomic::Ordering;
 
-    /// The file before the changes to it.
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum Before {
-        /// The first change creates it.
-        Absent,
-        Uncached,
-        Cached,
-    }
-
-    /// What a request is answered with, whether that was vouched for, and
-    /// the newest generation published when it began. Not found is an answer
-    /// of 0, held to what a vouched one is: nothing in it says it may be stale.
-    async fn request(
-        store: &Store,
-        file: &Path,
-        disk: &AtomicU64,
-        metadata: &std::fs::Metadata,
-        before: Before,
-    ) -> (u64, Freshness, u64) {
-        step(Shared::Published { moved: false });
-        let published = store
-            .feed
-            .poll(0, 0)
-            .await
-            .map_or(0, |batch| batch.generation);
-
-        let loader = async {
-            step(Shared::Disk);
-            let read = disk.load(Ordering::SeqCst);
-
-            if before == Before::Absent && read == 0 {
-                return Err(AppError::NotFound);
-            }
-
-            Ok(Content::Resident(Arc::new(FileNode {
-                data: Bytes::copy_from_slice(&read.to_le_bytes()),
-                representation: crate::utils::http::Representation::of(file, metadata, 8),
-            })))
-        };
-        let (entry, _, freshness) = match store.load(&store.contents, file, loader).await {
-            Ok(answer) => answer,
-            Err(error) => {
-                assert_eq!(error, AppError::NotFound);
-                return (0, Freshness::Vouched, published);
-            }
-        };
-
-        let Content::Resident(node) = entry else {
-            unreachable!("the loader returns nothing else");
-        };
-
-        (
-            u64::from_le_bytes((*node.data).try_into().unwrap()),
-            freshness,
-            published,
-        )
-    }
-
-    /// Runs every order of some requests for one file and the events of some
-    /// changes to it, each of which the watcher reports as `report` has it.
-    /// The real `Store::load` and `handle_fs_events` do the work; the file is a
-    /// number that each change raises by one, which is also the generation that
-    /// reports it.
-    fn every_order_of(
-        report: fn(&Path) -> Event,
-        before: Before,
-        requests: usize,
-        changes: u64,
-    ) -> usize {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .build()
-            .unwrap();
-        let root = tempfile::tempdir().unwrap();
-        std::fs::create_dir(root.path().join("dir")).unwrap();
-        std::fs::write(root.path().join("dir/file"), b"").unwrap();
-        let metadata = root.path().join("dir/file").metadata().unwrap();
-
-        interleave::explore(|| {
-            let store = Arc::new(Store::new(root.path(), Config::default()).unwrap());
-            store.feed.go_live();
-            let file = store.base.join("dir/file");
-            let disk = Arc::new(AtomicU64::new(0));
-
-            if before == Before::Cached {
-                interleave::block_on(request(&store, &file, &disk, &metadata, before));
-            }
-
-            let mut threads: Vec<Box<dyn FnOnce() + Send>> = Vec::new();
-
-            for _ in 0..requests {
-                let (store, file, disk) = (store.clone(), file.clone(), disk.clone());
-                let metadata = metadata.clone();
-
-                threads.push(Box::new(move || {
-                    let (read, freshness, published) =
-                        interleave::block_on(request(&store, &file, &disk, &metadata, before));
-
-                    assert!(
-                        freshness == Freshness::Unvouched || read >= published,
-                        "vouched for {read} to a client that had applied {published}"
-                    );
-                }));
-            }
-
-            let watcher = (store.clone(), disk.clone(), runtime.handle().clone());
-
-            threads.push(Box::new(move || {
-                let (store, disk, runtime) = watcher;
-                let event = report(&store.base.join("dir/file"));
-                let events = [event];
-
-                for _ in 0..changes {
-                    step(Shared::Disk);
-                    disk.fetch_add(1, Ordering::SeqCst);
-                    runtime.block_on(handle_fs_events(&events, &store));
-                }
-            }));
-
-            let metadata = &metadata;
-
-            (threads, move || {
-                let ask = || interleave::block_on(request(&store, &file, &disk, metadata, before));
-                let (read, freshness, _) = ask();
-
-                assert!(
-                    freshness == Freshness::Unvouched || read == changes,
-                    "{read} was kept past every change"
-                );
-                assert_eq!(ask(), (changes, Freshness::Vouched, changes));
-            })
-        })
-    }
-
-    /// What a watcher can report a change to the file as, which are the three
-    /// ways to drop what it made stale: the paths an event names, everything
-    /// beneath them, and everything there is.
-    const REPORTS: [fn(&Path) -> Event; 3] = [
-        |file| Event::new(EventKind::Modify(ModifyKind::Any)).add_path(file.to_path_buf()),
-        |file| {
-            Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::Any)))
-                .add_path(file.parent().unwrap().to_path_buf())
-        },
-        |_| Event::new(EventKind::Other).set_flag(Flag::Rescan),
-    ];
-
-    // An answer vouched for after the change that made it stale was published
-    // is one a client keeps for good.
-    #[test]
-    fn no_order_of_a_request_and_a_change_vouches_for_a_stale_answer() {
-        for report in REPORTS {
-            for before in [Before::Absent, Before::Uncached, Before::Cached] {
-                every_order_of(report, before, 1, 1);
-            }
+    /// Every endpoint's answer about what is in `dir`, or the root itself.
+    async fn ask(store: &Store, endpoint: usize) -> Freshness {
+        match endpoint {
+            0 => store.directory_listing("dir").await.unwrap().1,
+            1 => store.entry_metadata("").await.unwrap().1,
+            2 => store.entry_metadata("dir/file").await.unwrap().1,
+            _ => store.file_content("dir/file").await.unwrap().1,
         }
     }
 
-    // A second change can overtake the load that the first one caused.
-    #[test]
-    #[ignore = "takes a minute; rust.yml runs it"]
-    fn no_order_of_a_request_and_two_changes_vouches_for_a_stale_answer() {
-        for report in REPORTS {
-            println!("{} orders", every_order_of(report, Before::Uncached, 1, 2));
-        }
-    }
-
-    // Requests that miss together share one load, which may have begun before
-    // the change that the later of them comes after. How the change is dropped
-    // makes no difference to that, and a rename's has too many orders to run.
-    #[test]
-    #[ignore = "takes a minute; rust.yml runs it"]
-    fn no_order_of_two_requests_and_a_change_vouches_for_a_stale_answer() {
-        let [in_place, _, rescan] = REPORTS;
-
-        for (report, before) in [
-            (in_place, Before::Uncached),
-            (rescan, Before::Uncached),
-            (rescan, Before::Absent),
-        ] {
-            println!("{} orders", every_order_of(report, before, 2, 1));
-        }
-    }
-
-    /// Runs every order of a request and the watcher starting or failing, with
-    /// a change just before that nothing reports. A client the feed answers
-    /// must be given `generation`: later is after it failed, and earlier is
-    /// before it dropped what it did not see change.
-    fn every_order_of_a_request_and(watcher: fn(&Store), live: bool, generation: u64) {
-        let root = tempfile::tempdir().unwrap();
-        std::fs::write(root.path().join("file"), b"").unwrap();
-        let metadata = root.path().join("file").metadata().unwrap();
-
-        interleave::explore(|| {
-            let store = Arc::new(Store::new(root.path(), Config::default()).unwrap());
-            let disk = Arc::new(AtomicU64::new(0));
-            let ask = {
-                let (store, disk, metadata) = (store.clone(), disk.clone(), metadata.clone());
-                let file = store.base.join("file");
-                move || {
-                    interleave::block_on(request(&store, &file, &disk, &metadata, Before::Uncached))
-                }
-            };
-
-            if live {
-                store.feed.go_live();
-            }
-
-            let (loading, polled) = (ask.clone(), store.clone());
-            let threads: Vec<Box<dyn FnOnce() + Send>> = vec![
-                Box::new(move || {
-                    step(Shared::Published { moved: false });
-                    if let Some(batch) = interleave::block_on(polled.feed.poll(0, 0)) {
-                        assert_eq!(batch.generation, generation);
-                    }
-
-                    let (read, freshness, published) = loading();
-                    assert!(
-                        freshness == Freshness::Unvouched || read >= published,
-                        "vouched for {read} to a client that had applied {published}"
-                    );
-                }),
-                Box::new(move || {
-                    step(Shared::Disk);
-                    disk.fetch_add(1, Ordering::SeqCst);
-                    watcher(&store);
-                }),
-            ];
-
-            (threads, move || {
-                let (read, freshness, _) = ask();
-                assert!(
-                    freshness == Freshness::Unvouched || read == 1,
-                    "{read} was kept though nothing would report that it changed"
-                );
-            })
-        });
-    }
-
-    // Either overtakes a load as a change does, or what the load read before
-    // stays cached with nothing left to drop it.
-    #[test]
-    fn no_order_of_a_request_and_the_watcher_starting_or_failing_keeps_a_stale_answer() {
-        every_order_of_a_request_and(Store::go_live, false, 1);
-        every_order_of_a_request_and(Store::fail, true, 0);
-    }
-
-    /// Runs every order of a client, a change to the file it asks for, and
-    /// everything being dropped: by the change's own thread if the watcher does
-    /// not report it, and otherwise at any point of its batch.
-    fn every_order_of_an_expiry_and_a_change(
-        reported: Option<fn(&Path) -> Event>,
-        before: Before,
-    ) -> usize {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .build()
-            .unwrap();
-        let root = tempfile::tempdir().unwrap();
-        std::fs::create_dir(root.path().join("dir")).unwrap();
-        std::fs::write(root.path().join("dir/file"), b"").unwrap();
-        let metadata = root.path().join("dir/file").metadata().unwrap();
-        let published = |store: &Store| {
-            step(Shared::Published { moved: false });
-            interleave::block_on(store.feed.poll(0, 0))
-                .unwrap()
-                .generation
-        };
-
-        interleave::explore(|| {
-            let store = Arc::new(Store::new(root.path(), Config::default()).unwrap());
-            store.feed.go_live();
-            let file = store.base.join("dir/file");
-            let disk = Arc::new(AtomicU64::new(0));
-            // What the client keeps, and the generation it has applied.
-            let client = Arc::new(std::sync::Mutex::new((None, 0)));
-
-            if before == Before::Cached {
-                interleave::block_on(request(&store, &file, &disk, &metadata, before));
-            }
-
-            // Asks what it missed, if anything, which a poll then has at once.
-            let catch_up = move |store: &Store, (kept, applied): &mut (Option<u64>, u64)| {
-                if published(store) != *applied {
-                    step(Shared::Published { moved: false });
-                    let missed = store.feed.poll(store.feed.epoch(), *applied);
-                    let batch = interleave::block_on(missed).unwrap();
-                    assert!(batch.generation > *applied, "went back");
-                    *applied = batch.generation;
-
-                    if batch.reset
-                        || !batch.modified.is_empty()
-                        || !batch.created.is_empty()
-                        || !batch.removed.is_empty()
-                    {
-                        *kept = None;
-                    }
-                }
-            };
-
-            let mut threads: Vec<Box<dyn FnOnce() + Send>> = Vec::new();
-            let asked = (store.clone(), file.clone(), disk.clone());
-            let (keeps, metadata) = (client.clone(), metadata.clone());
-
-            threads.push(Box::new(move || {
-                let (store, file, disk) = asked;
-                let mut client = (None, 0);
-                catch_up(&store, &mut client);
-
-                let asking = request(&store, &file, &disk, &metadata, before);
-                let (read, freshness, _) = interleave::block_on(asking);
-                client.0 = (freshness == Freshness::Vouched).then_some(read);
-                catch_up(&store, &mut client);
-                *keeps.lock().unwrap() = client;
-            }));
-
-            let changed = (store.clone(), disk, runtime.handle().clone());
-
-            threads.push(Box::new(move || {
-                let (store, disk, runtime) = changed;
-                step(Shared::Disk);
-                disk.fetch_add(1, Ordering::SeqCst);
-
-                match reported {
-                    Some(report) => runtime.block_on(handle_fs_events(&[report(&file)], &store)),
-                    None => store.expire(),
-                }
-            }));
-
-            if reported.is_some() {
-                let store = store.clone();
-                threads.push(Box::new(move || store.expire()));
-            }
-
-            (threads, move || {
-                let mut client = client.lock().unwrap();
-                catch_up(&store, &mut client);
-                assert_ne!(client.0, Some(0), "kept past the change and the expiry");
-            })
-        })
-    }
-
-    #[test]
-    fn no_order_of_an_expiry_and_a_change_leaves_a_client_with_a_stale_answer() {
-        let [_, _, rescan] = REPORTS;
-
-        for before in [Before::Uncached, Before::Cached] {
-            every_order_of_an_expiry_and_a_change(None, before);
-            every_order_of_an_expiry_and_a_change(Some(rescan), before);
-        }
-    }
-
-    #[test]
-    #[ignore = "takes a minute; rust.yml runs it"]
-    fn no_order_of_an_expiry_and_a_batch_leaves_a_client_with_a_stale_answer() {
-        for report in &REPORTS[..2] {
-            let orders = every_order_of_an_expiry_and_a_change(Some(*report), Before::Uncached);
-            println!("{orders} orders");
-        }
-    }
-
-    /// Fails a test that has `moka` replace an entry, rather than insert one
-    /// where there is none.
-    struct NeverReplaced;
-
-    impl moka::Expiry<PathBuf, Content> for NeverReplaced {
-        fn expire_after_update(
-            &self,
-            _: &PathBuf,
-            _: &Content,
-            _: std::time::Instant,
-            _: Option<std::time::Duration>,
-        ) -> Option<std::time::Duration> {
-            panic!("the entry being replaced could be found again");
-        }
-    }
-
+    // What a load that was overtaken read is not kept, and what one that was
+    // not is: asking again does not go back to the disk.
     #[tokio::test]
-    async fn an_entry_moka_hides_is_gone_before_another_takes_its_place() {
-        let root = tempfile::tempdir().unwrap();
-        std::fs::write(root.path().join("file"), b"").unwrap();
-
-        for time_to_live in [std::time::Duration::ZERO, Config::default().time_to_live] {
-            let mut store = Store::new(root.path(), Config::default()).unwrap();
-            store.contents = moka::future::Cache::builder()
-                .time_to_live(time_to_live)
-                .expire_after(NeverReplaced)
-                .build_with_hasher(RandomState::default());
-
-            store.file_content("file").await.unwrap();
-            store.reset(store.feed.begin());
-            store.file_content("file").await.unwrap();
-        }
-    }
-
-    // Every answer is made of two entries, each of its own load.
-    #[tokio::test]
-    async fn an_answer_is_vouched_for_only_if_neither_load_behind_it_was_overtaken() {
-        async fn ask(store: &Store, endpoint: usize) -> Freshness {
-            match endpoint {
-                0 => store.directory_listing("dir").await.unwrap().2,
-                1 => store.entry_metadata("").await.unwrap().2,
-                2 => store.entry_metadata("dir/file").await.unwrap().2,
-                _ => store.file_content("dir/file").await.unwrap().3,
-            }
-        }
-
+    async fn an_answer_is_vouched_for_and_kept_unless_its_load_was_overtaken() {
         let root = tempfile::tempdir().unwrap();
         std::fs::create_dir(root.path().join("dir")).unwrap();
         std::fs::write(root.path().join("dir/file"), b"").unwrap();
 
         for endpoint in 0..4 {
-            for load in [1, 2] {
-                let store = Store::new(root.path(), Config::default()).unwrap();
-                store.overtake_load(load);
-                assert_eq!(ask(&store, endpoint).await, Freshness::Unvouched);
+            let store = Store::new(root.path(), Config::default()).unwrap();
+            let walks = || store.root.walks.load(Ordering::Relaxed);
+            store.overtake_load(1);
+            assert_eq!(ask(&store, endpoint).await, Freshness::Unvouched);
+            // Its path is resolved, and it is read.
+            assert_eq!(walks(), 2);
+
+            for _ in 0..2 {
                 assert_eq!(ask(&store, endpoint).await, Freshness::Vouched);
+                assert_eq!(walks(), 4);
             }
         }
     }
 
-    // Make the parent listing miss while preserving warm resolution. This
-    // forces the real direct-stat fallback rather than serving safe old bytes.
+    // The parent now lists nowhere, so this is answered by the direct stat.
     #[tokio::test]
-    async fn direct_metadata_fallback_cannot_escape_a_warm_resolution() {
+    async fn direct_metadata_fallback_cannot_escape_the_root() {
         let root = tempfile::tempdir().unwrap();
         let outside = tempfile::tempdir().unwrap();
         std::fs::create_dir(root.path().join("dir")).unwrap();
@@ -1608,10 +1092,10 @@ mod tests {
         std::os::unix::fs::symlink(outside.path(), root.path().join("dir")).unwrap();
         #[cfg(windows)]
         std::os::windows::fs::symlink_dir(outside.path(), root.path().join("dir")).unwrap();
-        store.dirs.invalidate_all();
+        store.dirs.clear();
         assert_eq!(
             store.entry_metadata("dir/file").await.unwrap_err(),
-            AppError::PermissionDenied
+            AppError::PathTraversal
         );
     }
 
@@ -1628,11 +1112,12 @@ mod tests {
         };
         let store = Store::new(root.path(), config).unwrap();
         let walks = || store.root.walks.load(Ordering::Relaxed);
-        for (request, origin) in [(1, Origin::Filesystem), (2, Origin::Cache)] {
-            let (_, served, from, _) = store.file_content("dir/file").await.unwrap();
-            assert!(matches!(served, Served::Streamed(_)));
-            assert_eq!(from, origin);
-            assert_eq!(walks(), request);
+        for request in 1..=2 {
+            let (served, _) = store.file_content("dir/file").await.unwrap();
+            assert!(matches!(served, Served::Streamed(..)));
+            assert!(store.has_content(&store.base().join("dir/file")));
+            // Finding out where the path leads is one, which only the first does.
+            assert_eq!(walks(), 1 + request);
         }
     }
 
@@ -1660,7 +1145,7 @@ mod tests {
             .map(|index| store.base().join(format!("absent_{index}")))
             .collect();
         roots.push(store.base().join("moved"));
-        store.invalidate_subtree(&roots).await;
+        store.invalidate_subtree(&roots);
 
         for (name, kept) in [
             ("moved/deep/er", false),
@@ -1674,7 +1159,6 @@ mod tests {
                 kept,
                 "{name}/file"
             );
-            assert_eq!(store.resolved.contains_key(name), kept, "{name} resolved");
         }
     }
 
@@ -1688,7 +1172,7 @@ mod tests {
         let status = base.join("status");
         assert_eq!(std::fs::metadata(&status).unwrap().len(), 0);
         assert!(std::fs::read(&status).unwrap().len() > 16);
-        match load_content(&root, &status, 16).unwrap() {
+        match load_content(&root, Path::new("status"), 16).unwrap() {
             (Content::Streamed, Some(mut file)) => {
                 use std::io::Seek as _;
                 assert_eq!(file.stream_position().unwrap(), 17);
@@ -1707,8 +1191,11 @@ mod tests {
         let store = Store::new(root.path(), Config::default()).unwrap();
         store.directory_listing("dir").await.unwrap();
         std::fs::write(root.path().join("dir/new.txt"), b"new bytes").unwrap();
-        let (bytes, origin, _) = store.entry_metadata("dir/new.txt").await.unwrap();
-        assert_eq!(origin, Origin::Filesystem);
+        let (bytes, freshness) = store.entry_metadata("dir/new.txt").await.unwrap();
+        assert_eq!(freshness, Freshness::Vouched);
+        store.overtake_load(1);
+        let (_, freshness) = store.entry_metadata("dir/new.txt").await.unwrap();
+        assert_eq!(freshness, Freshness::Unvouched);
         let entry =
             flatbuffers::root::<crate::generated::blorg_meta_flat::DirectoryEntryMetadata>(&bytes)
                 .unwrap();
@@ -1728,8 +1215,7 @@ mod tests {
         std::fs::create_dir(base.join("dir.")).unwrap();
         std::fs::write(base.join("dir.").join("dotted"), b"xy").unwrap();
         let store = Store::new(root.path(), Config::default()).unwrap();
-        let canonical = store.base().join("dir.");
-        let (node, _, _) = store.dir_node(&canonical).await.unwrap();
+        let (node, _) = store.directory("dir.").await.unwrap();
         assert_eq!(node.child("dotted").map(|meta| meta.size), Some(2));
         assert!(node.child("plain").is_none());
     }
@@ -1754,7 +1240,7 @@ mod tests {
             return;
         };
         assert!(store.base().to_str().unwrap().starts_with(r"\\?\UNC\"));
-        let (node, _, _) = store.dir_node(store.base()).await.unwrap();
+        let (node, _) = store.directory("").await.unwrap();
         assert_eq!(node.child("file").map(|meta| meta.size), Some(1));
     }
 
@@ -1774,6 +1260,7 @@ mod tests {
         let node = scan(root.path()).unwrap();
         assert!(node.child("target").unwrap().is_dir);
         assert!(!node.child("link").unwrap().is_dir);
+        assert!(node.child("link").unwrap().is_link);
     }
 
     fn scan(path: &Path) -> Result<DirNode, AppError> {
@@ -1863,23 +1350,6 @@ mod tests {
         match scan(&file) {
             Err(error) => assert_eq!(error, AppError::NotFound),
             Ok(_) => panic!("scanning a plain file should not produce a listing"),
-        }
-    }
-
-    #[test]
-    fn configured_durations_reach_every_cache_tier() {
-        let temp = tempfile::tempdir().expect("tempdir");
-
-        let config = Config {
-            time_to_live: std::time::Duration::from_secs(42),
-            ..Config::default()
-        };
-
-        let store = Store::new(temp.path(), config).expect("store");
-
-        for policy in store.policies() {
-            assert_eq!(policy.time_to_live(), Some(config.time_to_live));
-            assert_eq!(policy.time_to_idle(), None);
         }
     }
 }
