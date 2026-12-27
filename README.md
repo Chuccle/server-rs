@@ -24,6 +24,8 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo run --release -- <directory to serve>    # listens on $PORT (default 8080; anything but a port number is an error)
 ```
 
+With the `logging` feature, the log goes to stderr at `RUST_LOG`'s level, `info` unless set, which can also come from a `.env` file. A request the server refuses, such as one for a file that is not there, is logged at `debug`; only a failure of the server's own is an error.
+
 Every open, stat and directory scan goes through a handle on the served directory, so nothing outside it can be reached, even through a path that has since had an ancestor replaced. A streamed file's headers and bytes come from the same open file.
 
 Links are not served, wherever they lead: a symlink, a junction on Windows, and a file with more than one hard link are answered with 404 and left out of listings. A hard link looks like any other file and nothing in it says where the other names are, so a file with two names inside the served directory is refused under both. One that is cached when it gets its second name can still be answered for up to a minute. On Windows a listing does not say how many links a file has, so there such a file is still listed, with its size and times, and only opening it is refused. What is mounted inside the served directory is served as part of it.

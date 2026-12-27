@@ -43,7 +43,12 @@ impl From<tokio::task::JoinError> for AppError {
 
 impl axum::response::IntoResponse for AppError {
     fn into_response(self) -> axum::response::Response {
-        log::error!("API error: {self}");
+        let level = if self == Self::Internal {
+            log::Level::Error
+        } else {
+            log::Level::Debug
+        };
+        log::log!(level, "API error: {self}");
 
         let status = match self {
             Self::PermissionDenied | Self::PathTraversal => axum::http::StatusCode::FORBIDDEN,
@@ -54,5 +59,48 @@ impl axum::response::IntoResponse for AppError {
         };
 
         axum::response::IntoResponse::into_response(status)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::response::IntoResponse as _;
+
+    thread_local! {
+        static LOGGED: std::cell::RefCell<Vec<log::Level>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    struct Recorder;
+
+    impl log::Log for Recorder {
+        fn enabled(&self, _: &log::Metadata) -> bool {
+            true
+        }
+
+        fn log(&self, record: &log::Record) {
+            LOGGED.with_borrow_mut(|logged| logged.push(record.level()));
+        }
+
+        fn flush(&self) {}
+    }
+
+    #[test]
+    fn only_a_failure_of_the_server_is_logged_as_an_error() {
+        log::set_logger(&Recorder).unwrap();
+        log::set_max_level(log::LevelFilter::Trace);
+
+        for error in [
+            AppError::PathTraversal,
+            AppError::NotFound,
+            AppError::PermissionDenied,
+            AppError::Internal,
+            AppError::BadRequest,
+            AppError::FeedUnavailable,
+        ] {
+            let _ = error.into_response();
+            let as_error = LOGGED.take().contains(&log::Level::Error);
+            assert_eq!(as_error, error == AppError::Internal, "{error}");
+        }
     }
 }
