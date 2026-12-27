@@ -66,7 +66,8 @@ numbers fiction:
   indicative.
 
 Run each configuration at least three times and compare the spread, not single
-runs.
+runs. Once a minute the server drops everything it has cached, so a longer run
+includes loading it again.
 
 ## Attribution
 
@@ -122,6 +123,9 @@ than attaching mid-run — this also cancels out one-time startup cost (this
 server's watcher walks the whole tree once at startup, which otherwise swamps
 a small request count):
 
+Both launches have to end within a minute of starting, when the server first
+drops what it has cached and loads it again.
+
 ```bash
 # N requests
 pkill -f ./server-rs; sleep 1
@@ -141,9 +145,9 @@ as an argument* matches the script's own command line and kills the script,
 not the server. Anchor the pattern (`pkill -f "^${BIN} "`) or match on
 something the caller's own argv can't contain.
 
-A warm request should show zero marginal `statx`/`openat`/`getdents64` — pure
-socket work. If it does not, a cache tier is missing. Measured this way,
-`statx` was bit-for-bit identical (6020) between a 50-request and a
+A warm metadata request should show zero marginal
+`statx`/`openat`/`getdents64` — pure socket work. If it does not, a cache tier is missing. Measured this way,
+`statx` was bit-for-bit identical (3019) between a 50-request and a
 250-request run of `/get_dir_info` against a 3000-file directory — zero
 marginal filesystem syscalls per warm request. The same test against
 `master` as it then was showed exactly +1 `statx` and +3 `lstat` per additional
