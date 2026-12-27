@@ -66,8 +66,10 @@ loom = { version = "0.7.3", features = ["futures"], optional = true }
 futures-util = { version = "0.3.34", default-features = false, features = ["alloc"] }
 percent-encoding = "2.3.2"
 cap-std = "4.0.3"
+# Opens without following a symlink, which cap-std alone cannot be asked for.
+cap-fs-ext = "4.0.3"
 
-# Tells a symlink loop apart from other I/O errors; already in the tree via
+# Tells a refused symlink from other I/O errors; already in the tree via
 # tokio.
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.189"

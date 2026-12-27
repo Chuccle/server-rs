@@ -19,11 +19,11 @@ pub enum AppError {
 }
 
 /// A name the client sent that no file could have (too long, or holding a
-/// character Windows forbids) is the client's error, and a symlink loop names
-/// nothing; neither is the server failing.
+/// character Windows forbids) is the client's error, and a symlink is not
+/// served; neither is the server failing.
 impl From<std::io::Error> for AppError {
     fn from(error: std::io::Error) -> Self {
-        if error.raw_os_error() == Some(SYMLINK_LOOP) {
+        if error.raw_os_error() == Some(SYMLINK) {
             return Self::NotFound;
         }
 
@@ -36,12 +36,12 @@ impl From<std::io::Error> for AppError {
     }
 }
 
-/// `ErrorKind::FilesystemLoop` is unstable, so a loop is told by its code.
+/// What opening a symlink without following it fails with.
 #[cfg(unix)]
-const SYMLINK_LOOP: i32 = libc::ELOOP;
+const SYMLINK: i32 = libc::ELOOP;
 
 #[cfg(windows)]
-const SYMLINK_LOOP: i32 = windows_sys::Win32::Foundation::ERROR_CANT_RESOLVE_FILENAME.cast_signed();
+const SYMLINK: i32 = windows_sys::Win32::Foundation::ERROR_STOPPED_ON_SYMLINK.cast_signed();
 
 impl From<tokio::task::JoinError> for AppError {
     fn from(_: tokio::task::JoinError) -> Self {

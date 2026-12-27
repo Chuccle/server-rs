@@ -40,8 +40,9 @@ pub(crate) mod directory {
     /// junctions), which std reports as symlinks rather than directories.
     const NAME_SURROGATE: u32 = 0x2000_0000;
 
-    /// Every child of `directory` with a UTF-8 name, and its metadata, not
-    /// following symlinks.
+    /// Every child of `directory` with a UTF-8 name, and its metadata, but for
+    /// symlinks and junctions. A file with other hard links is among them,
+    /// because an entry does not say how many it has.
     ///
     /// The handle stays open while `directory` is borrowed, and the system
     /// writes no more than `size` bytes into `buffer`, which it fills with
@@ -116,7 +117,10 @@ pub(crate) mod directory {
         }
 
         let reparse = info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0;
-        let surrogate = reparse && info.EaSize & NAME_SURROGATE != 0;
+
+        if reparse && info.EaSize & NAME_SURROGATE != 0 {
+            return None;
+        }
 
         Some((
             name.into_boxed_str(),
@@ -125,8 +129,7 @@ pub(crate) mod directory {
                 created: ticks(info.CreationTime),
                 modified: ticks(info.LastWriteTime),
                 accessed: ticks(info.LastAccessTime),
-                is_dir: info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0 && !surrogate,
-                is_link: surrogate,
+                is_dir: info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0,
             },
         ))
     }
