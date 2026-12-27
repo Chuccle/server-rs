@@ -125,20 +125,21 @@ pub async fn get_file_handler(
     axum::extract::State(data): axum::extract::State<std::sync::Arc<AppState>>,
     request: axum::http::Request<axum::body::Body>,
 ) -> Result<axum::response::Response, AppError> {
-    let path = extract_path(request.uri())?.into_owned();
+    let (request, _) = request.into_parts();
+    let path = extract_path(&request.uri)?;
     log::debug!("[FILE READ] Handling request for: {path}");
 
     let (content, freshness) = data.store.file_content(&path).await?;
 
     let mut response = match content {
         utils::cache::Served::Resident(node) => {
-            utils::http::resident_response(&node, request.method(), request.headers())
+            utils::http::resident_response(&node, &request.method, &request.headers)
         }
 
         // The open handle: reopening the path would bring back the traversal
         // race.
         utils::cache::Served::Streamed(file, path) => {
-            utils::http::streamed_response(file, &path, request.method(), request.headers())?
+            utils::http::streamed_response(file, &path, &request.method, &request.headers)?
         }
     };
 
