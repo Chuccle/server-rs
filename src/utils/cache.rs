@@ -9,9 +9,11 @@
 //!   encoded as `FlatBuffers`.
 //! * `contents` - a file to its bytes, for files small enough to hold resident.
 //!
-//! An entry is only ever kept under the path it was read from. A request that
-//! goes through a symlink finds none, so it resolves its path each time and
-//! then uses the target's entry.
+//! An entry is only ever kept under the path it was read from. On Windows a
+//! request can spell that in another case; it finds none, so it asks how the
+//! disk spells its path each time and then uses that entry.
+//!
+//! Links are not served, of any kind; see [`path::Root`].
 //!
 //! There is deliberately no per-entry metadata cache. A directory's listing
 //! already contains every child's metadata, so single-entry lookups read out of
@@ -36,9 +38,8 @@
 //! change that made it stale is kept for good. An entry is therefore cached
 //! only if no generation began while it loaded - see [`Feed::admit`] - and
 //! whatever is in the cache is current. A load that was overtaken is served with
-//! `Cache-Control: no-store`, as is any answer for a path that reached its
-//! target through a symlink: the watcher reports the target's path, which is
-//! not the one the client asked by.
+//! `Cache-Control: no-store`, as is any answer for a path that the disk spells
+//! in another way, which is how the watcher reports it.
 
 use crate::error::AppError;
 #[cfg(all(test, feature = "loom"))]
@@ -98,8 +99,6 @@ pub struct DirNode {
     own: RawMeta,
     /// In name order.
     children: Box<[(Box<str>, RawMeta)]>,
-    /// Whether any child is a symlink.
-    links: bool,
     weight: usize,
 }
 
@@ -128,6 +127,11 @@ fn stat_children(entries: &[cap_std::fs::DirEntry]) -> Vec<(Box<str>, RawMeta)> 
         // addressed through a query string either.
         let name = entry.file_name().into_string().ok()?;
         let metadata = entry.metadata().ok()?;
+
+        // Not served, so not listed.
+        if path::is_link(&metadata) {
+            return None;
+        }
 
         Some((name.into_boxed_str(), RawMeta::from_cap(&metadata)))
     }
@@ -190,8 +194,8 @@ impl DirNode {
     /// Read an opened directory and encode everything the hot path will ever
     /// need. Taking the directory opened, rather than a path, leaves where it
     /// may be opened from to the caller: the store opens beneath its export
-    /// root. Child metadata does not follow symlinks, as with std's
-    /// `DirEntry`; see [`Self::followed`].
+    /// root. Links are left out, but for a hard link on Windows, whose listings
+    /// do not tell one from any other file.
     ///
     /// Blocking: one `metadata` call plus one walk of the entries. The sort and
     /// the listing encode happen here so that no request ever pays for them.
@@ -227,22 +231,9 @@ impl DirNode {
         Self {
             listing,
             own,
-            links: children.iter().any(|(_, meta)| meta.is_link),
             children: children.into_boxed_slice(),
             weight: footprint,
         }
-    }
-
-    /// The same directory with what each symlink leads to in its place, by the
-    /// metadata `target` gives for its name. One that leads nowhere it may be
-    /// followed stays as itself.
-    fn followed(&self, target: impl Fn(&str) -> Option<RawMeta>) -> Self {
-        let children = self.children().map(|(name, meta)| {
-            let led_to = if meta.is_link { target(name) } else { None };
-            (name.into(), led_to.unwrap_or(meta))
-        });
-
-        Self::of(self.own, children.collect())
     }
 
     /// The pre-encoded listing. Cloning a [`Bytes`] is a refcount bump.
@@ -278,9 +269,7 @@ impl DirNode {
 
     /// Metadata for one child, by its exact on-disk name.
     ///
-    /// Callers pass the name taken from a canonical path, which already carries
-    /// the on-disk spelling, so an exact comparison is correct even on
-    /// case-insensitive filesystems.
+    /// In any other case it is not found, on Windows too.
     pub fn child(&self, name: &str) -> Option<RawMeta> {
         let position = self
             .children
@@ -301,8 +290,7 @@ pub struct FileNode {
 /// Why a load has nothing to keep under the path it was for.
 enum Miss {
     Failed(AppError),
-    /// The path leads through a symlink to this one. On Windows it may only
-    /// have been spelled in another case.
+    /// The disk spells the path like this. Only on Windows is it not the same.
     Elsewhere(PathBuf),
 }
 
@@ -442,9 +430,8 @@ const SUBTREE_BATCH: usize = 32;
 impl Store {
     /// # Errors
     ///
-    /// Propagates the I/O error if `base` cannot be canonicalised. Every
-    /// containment check downstream compares against the canonical form, so
-    /// this has to happen exactly once, here.
+    /// Propagates the I/O error if `base` cannot be canonicalised, which is how
+    /// the watcher names what is beneath it.
     pub fn new(base: &Path, config: Config) -> std::io::Result<Self> {
         let base = std::fs::canonicalize(base)?;
         let root = Arc::new(path::Root::new(&base)?);
@@ -506,8 +493,7 @@ impl Store {
     /// there, and the path it is kept under.
     ///
     /// Whether that path is the key's own is found out in the load that reads
-    /// it, so no change can come between the two and leave what a symlink led
-    /// to under the symlink's path.
+    /// it, so no change to it can come between the two.
     async fn named<'key, V, X>(
         &self,
         cache: &Cache<V>,
@@ -526,14 +512,14 @@ impl Store {
 
         let mut path = Cow::Borrowed(key);
 
-        // A second turn is for a symlink, and more only for a tree that changes
-        // between them.
+        // A second turn is for another spelling, and more only for a tree that
+        // changes between them.
         loop {
             let loader = async {
                 let (root, path, read) = (Arc::clone(&self.root), path.to_path_buf(), read.clone());
 
                 spawn_blocking(move || {
-                    let canonical = root.resolve(&path)?;
+                    let canonical = root.spelling(&path)?;
 
                     if canonical == path {
                         Ok(read(&root, &path)?)
@@ -555,7 +541,7 @@ impl Store {
         }
     }
 
-    /// A directory as it was scanned, symlinks in it as themselves.
+    /// A directory as it was scanned.
     async fn directory(&self, key: &str) -> Result<(Arc<DirNode>, Freshness), AppError> {
         let (_, node, _, freshness) = self
             .named(&self.dirs, key, |root, path| {
@@ -576,32 +562,6 @@ impl Store {
             .collect()
     }
 
-    /// `node`, scanned from the directory `key` names, with what the symlinks
-    /// in it lead to in their place, since a client opens an entry by the size
-    /// and kind its listing gave. Those are looked up for each answer, and none
-    /// can be kept: the watcher reports a target changing under its own name.
-    async fn follow(
-        &self,
-        key: &str,
-        node: Arc<DirNode>,
-        freshness: Freshness,
-    ) -> Result<(Arc<DirNode>, Freshness), AppError> {
-        if !node.links {
-            return Ok((node, freshness));
-        }
-
-        let (root, path) = (Arc::clone(&self.root), PathBuf::from(key));
-        let node = spawn_blocking(move || {
-            node.followed(|name| {
-                let metadata = root.metadata(&path.join(name)).ok()?;
-                Some(RawMeta::from_cap(&metadata))
-            })
-        })
-        .await?;
-
-        Ok((Arc::new(node), Freshness::Unvouched))
-    }
-
     /// Serialised listing for a directory.
     ///
     /// # Errors
@@ -610,7 +570,6 @@ impl Store {
     pub async fn directory_listing(&self, raw: &str) -> Result<(Bytes, Freshness), AppError> {
         let key = path::normalize(raw)?;
         let (node, freshness) = self.directory(&key).await?;
-        let (node, freshness) = self.follow(&key, node, freshness).await?;
 
         Ok((node.listing(), freshness))
     }
@@ -644,7 +603,6 @@ impl Store {
     ) -> Result<(Bytes, Freshness), AppError> {
         let key = path::normalize(raw)?;
         let (root, freshness) = self.directory(&key).await?;
-        let (root, freshness) = self.follow(&key, root, freshness).await?;
         let mut remaining = budget.saturating_sub(root.entries());
         let mut levels = vec![(key.into_owned(), root)];
         let mut descendants = Vec::new();
@@ -720,15 +678,9 @@ impl Store {
 
     /// One subdirectory's node for a subtree answer, or `None` if it cannot be
     /// listed, or the feed cannot vouch for it.
-    ///
-    /// It cannot for one with a symlink in it, once that is followed.
     async fn subtree_child(&self, key: &str) -> Option<Arc<DirNode>> {
         let _permit = self.subtree_lookups.acquire().await.ok()?;
         let (node, freshness) = self.directory(key).await.ok()?;
-
-        if node.links {
-            return None;
-        }
 
         (freshness == Freshness::Vouched).then_some(node)
     }
@@ -754,20 +706,19 @@ impl Store {
 
         if let Ok((node, freshness)) = self.directory(parent).await
             && let Some(meta) = node.child(name)
-            && !meta.is_link
         {
             return Ok((flat::entry(&meta), freshness));
         }
 
-        // A symlink, which its target answers for. Or the parent could not be
-        // listed, or the entry appeared after it was scanned and the watcher
-        // has not caught up yet: look at the entry itself rather than hide a
-        // readable one behind an unreadable or stale parent.
+        // The parent could not be listed, or the entry appeared after it was
+        // scanned and the watcher has not caught up yet: look at the entry
+        // itself rather than hide a readable one behind an unreadable or stale
+        // parent.
         let generation = self.feed.current();
         let path = PathBuf::from(&*key);
         let root = Arc::clone(&self.root);
         let (meta, named) = spawn_blocking(move || {
-            let canonical = root.resolve(&path)?;
+            let canonical = root.spelling(&path)?;
             let meta = RawMeta::from_cap(&root.metadata(&canonical)?);
 
             Ok::<_, AppError>((meta, path::spells(&canonical, &path)))
@@ -1069,19 +1020,19 @@ pub async fn handle_fs_events(events: impl IntoIterator<Item = &notify::Event>, 
     // Whether a structural path was created or removed is decided by whether
     // it exists now, after the batch: a rename reports both of its paths, and
     // only this tells the old one from the new.
-    let exists = spawn_blocking(move || {
-        (!content_changes.iter().any(|path| has_other_links(path))).then(|| {
-            structural
-                .iter()
-                .map(|path| path.symlink_metadata().is_ok())
-                .collect::<Vec<_>>()
-        })
+    let root = Arc::clone(&store.root);
+    let structure = spawn_blocking(move || {
+        structure
+            .into_iter()
+            .map(|key| match root.metadata(Path::new(&*key)) {
+                Ok(_) => (key, Kind::Created),
+                Err(_) => (key, Kind::Removed),
+            })
+            .collect::<Vec<_>>()
     })
     .await;
 
-    // A file changed through one hard link changed under names the watcher
-    // does not give, so any of them may be cached.
-    let Ok(Some(exists)) = exists else {
+    let Ok(structure) = structure else {
         store.reset(generation);
         return;
     };
@@ -1089,31 +1040,10 @@ pub async fn handle_fs_events(events: impl IntoIterator<Item = &notify::Event>, 
     let changes = contents
         .into_iter()
         .map(|key| (key, Kind::Modified))
-        .chain(
-            structure
-                .into_iter()
-                .zip(exists)
-                .map(|(key, exists)| (key, if exists { Kind::Created } else { Kind::Removed })),
-        )
+        .chain(structure)
         .collect();
 
     store.feed.publish(generation, changes);
-}
-
-#[cfg(unix)]
-fn has_other_links(path: &Path) -> bool {
-    use std::os::unix::fs::MetadataExt as _;
-
-    // A directory's links are its own and its children's `..`.
-    path.symlink_metadata()
-        .is_ok_and(|metadata| !metadata.is_dir() && metadata.nlink() > 1)
-}
-
-/// The standard library does not give a file's link count on Windows, where
-/// the feed is off and clients expire answers on a timer.
-#[cfg(not(unix))]
-const fn has_other_links(_: &Path) -> bool {
-    false
 }
 
 #[cfg(test)]
@@ -1144,36 +1074,13 @@ mod tests {
             let walks = || store.root.walks.load(Ordering::Relaxed);
             store.overtake_load(1);
             assert_eq!(ask(&store, endpoint).await, Freshness::Unvouched);
-            // Its path is resolved, and it is read.
-            assert_eq!(walks(), 2);
+            let load = walks();
 
             for _ in 0..2 {
                 assert_eq!(ask(&store, endpoint).await, Freshness::Vouched);
-                assert_eq!(walks(), 4);
+                assert_eq!(walks(), 2 * load);
             }
         }
-    }
-
-    // The parent now lists nowhere, so this is answered by the direct stat.
-    #[tokio::test]
-    async fn direct_metadata_fallback_cannot_escape_the_root() {
-        let root = tempfile::tempdir().unwrap();
-        let outside = tempfile::tempdir().unwrap();
-        std::fs::create_dir(root.path().join("dir")).unwrap();
-        std::fs::write(root.path().join("dir/file"), b"inside").unwrap();
-        std::fs::write(outside.path().join("file"), b"outside secret").unwrap();
-        let store = Store::new(root.path(), Config::default()).unwrap();
-        store.entry_metadata("dir/file").await.unwrap();
-        std::fs::rename(root.path().join("dir"), root.path().join("old")).unwrap();
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(outside.path(), root.path().join("dir")).unwrap();
-        #[cfg(windows)]
-        std::os::windows::fs::symlink_dir(outside.path(), root.path().join("dir")).unwrap();
-        store.dirs.clear();
-        assert_eq!(
-            store.entry_metadata("dir/file").await.unwrap_err(),
-            AppError::PathTraversal
-        );
     }
 
     // The load that finds a file too large to hold has it open already, so a
@@ -1193,8 +1100,8 @@ mod tests {
             let (served, _) = store.file_content("dir/file").await.unwrap();
             assert!(matches!(served, Served::Streamed(..)));
             assert!(store.has_content(&store.base().join("dir/file")));
-            // Finding out where the path leads is one, which only the first does.
-            assert_eq!(walks(), 1 + request);
+            // Only Windows asks how the path is spelled, and only the first time.
+            assert_eq!(walks(), usize::from(cfg!(windows)) + request);
         }
     }
 
@@ -1339,25 +1246,6 @@ mod tests {
         assert!(store.base().to_str().unwrap().starts_with(r"\\?\UNC\"));
         let (node, _) = store.directory("").await.unwrap();
         assert_eq!(node.child("file").map(|meta| meta.size), Some(1));
-    }
-
-    // A listing reports a symlink as itself, as `DirEntry::metadata` does on
-    // unix, not as the directory it points at.
-    #[cfg(windows)]
-    #[test]
-    fn a_listing_reports_a_directory_symlink_as_not_a_directory() {
-        let root = tempfile::tempdir().unwrap();
-        std::fs::create_dir(root.path().join("target")).unwrap();
-        if std::os::windows::fs::symlink_dir("target", root.path().join("link")).is_err() {
-            eprintln!(
-                "a_listing_reports_a_directory_symlink_as_not_a_directory: cannot create symlinks; nothing to test"
-            );
-            return;
-        }
-        let node = scan(root.path()).unwrap();
-        assert!(node.child("target").unwrap().is_dir);
-        assert!(!node.child("link").unwrap().is_dir);
-        assert!(node.child("link").unwrap().is_link);
     }
 
     fn scan(path: &Path) -> Result<DirNode, AppError> {

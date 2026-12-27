@@ -2,8 +2,7 @@
 
 use crate::utils::windows::time::file_time;
 
-/// One filesystem entry, reduced to the five scalars the wire schema carries
-/// and whether they are a symlink's own.
+/// One filesystem entry, reduced to the five scalars the wire schema carries.
 ///
 /// `Copy` and free of pointers on purpose: directory children are held in one
 /// slice, each beside its name, so a listing walk reads metadata in order
@@ -18,8 +17,6 @@ pub struct RawMeta {
     pub modified: u64,
     pub accessed: u64,
     pub is_dir: bool,
-    /// Nothing but a listing's own child is: every other lookup follows it.
-    pub is_link: bool,
 }
 
 impl RawMeta {
@@ -41,7 +38,6 @@ impl RawMeta {
             modified: file_time(modified),
             accessed: or_modified(metadata.accessed()),
             is_dir: metadata.is_dir(),
-            is_link: metadata.is_symlink(),
         }
     }
 }

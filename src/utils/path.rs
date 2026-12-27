@@ -6,6 +6,7 @@
 //! a warm request reach its payload without ever calling `canonicalize`.
 
 use crate::error::AppError;
+use cap_fs_ext::{DirExt as _, FollowSymlinks, OpenOptionsFollowExt as _};
 #[cfg(all(test, feature = "loom"))]
 use loom::sync::atomic::AtomicUsize;
 use std::borrow::Cow;
@@ -13,16 +14,18 @@ use std::path::{Path, PathBuf};
 #[cfg(all(test, not(feature = "loom")))]
 use std::sync::atomic::AtomicUsize;
 
-/// Filesystem access stays beneath this opened export root even when a cached
-/// pathname is renamed or replaced. Canonicalisation selects an in-root name;
-/// capability operations enforce the boundary at the actual access.
+/// Filesystem access stays beneath this opened export root, and goes through no
+/// link: every directory on the way is opened from the one above it, and
+/// neither it nor what it leads to may be a symlink, or a junction on Windows.
+/// Nor may a file have a second name, which could be outside.
 pub(crate) struct Root {
+    #[cfg(windows)]
     base: PathBuf,
     directory: cap_std::fs::Dir,
     /// Whether an open whose path is cached never waits; see [`Self::open_now`].
     #[cfg(target_os = "linux")]
     local: bool,
-    /// Times the disk was gone to, retries included, but not an
+    /// Times the disk was gone to, but not an
     /// [`Self::open_now`] that opened nothing. It also shows loom that each is a
     /// step, and one that a change to the files does not commute with.
     #[cfg(test)]
@@ -34,6 +37,7 @@ impl Root {
         let directory = cap_std::fs::Dir::open_ambient_dir(base, cap_std::ambient_authority())?;
 
         Ok(Self {
+            #[cfg(windows)]
             base: base.to_path_buf(),
             #[cfg(target_os = "linux")]
             local: is_local(&directory),
@@ -43,20 +47,14 @@ impl Root {
         })
     }
 
-    /// The canonical path of `path`, both below the root.
-    ///
-    /// `canonicalize` resolves symlinks, junctions and 8.3 aliases to select an
-    /// in-root spelling. Hardlinks do not redirect a pathname. The containment
-    /// check here is not what enforces it: every access does so again.
+    /// `path` as the disk spells it.
     ///
     /// # Errors
     ///
-    /// [`AppError::PathTraversal`] if it leaves the root, plus the usual I/O
-    /// mappings if it cannot be resolved at all.
-    pub(crate) fn resolve(&self, path: &Path) -> Result<PathBuf, AppError> {
-        #[cfg(test)]
-        self.walks
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    /// As [`Self::metadata`], which settles first that no link is on the way.
+    #[cfg(windows)]
+    pub(crate) fn spelling(&self, path: &Path) -> std::io::Result<PathBuf> {
+        self.metadata(path)?;
 
         let canonical = if path.as_os_str().is_empty() {
             std::fs::canonicalize(&self.base)
@@ -67,81 +65,50 @@ impl Root {
         canonical
             .strip_prefix(&self.base)
             .map(Path::to_path_buf)
-            .map_err(|_| AppError::PathTraversal)
+            .map_err(|_| std::io::ErrorKind::NotFound.into())
     }
 
-    /// cap-std rejects absolute symlinks. A name may contain one pointing inside
-    /// the root, so retry once using its current canonical spelling. The retry
-    /// still accesses through the capability, never an ambient open of the
-    /// newly canonicalised pathname.
-    ///
-    /// cap-std refuses an escape with an error of its own, which carries no
-    /// OS code; one that does is the filesystem denying access, which a second
-    /// spelling cannot change.
-    fn access<T>(
+    /// Only Windows finds a name spelled in another way.
+    #[cfg(not(windows))]
+    #[allow(clippy::unused_self, clippy::unnecessary_wraps)]
+    pub(crate) fn spelling(&self, path: &Path) -> std::io::Result<PathBuf> {
+        Ok(path.to_path_buf())
+    }
+
+    /// Does `operation` on the directory `path` is in and its name there. The
+    /// operation is what refuses a link by that name.
+    fn walk<T>(
         &self,
         path: &Path,
-        operation: impl Fn(&Path) -> std::io::Result<T>,
+        operation: impl FnOnce(&cap_std::fs::Dir, &Path) -> std::io::Result<T>,
     ) -> std::io::Result<T> {
-        let walk = |path: &Path| {
-            #[cfg(test)]
-            self.walks
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        #[cfg(test)]
+        self.walks
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
-            operation(if path.as_os_str().is_empty() {
-                Path::new(".")
-            } else {
-                path
-            })
-        };
+        let mut above = None;
 
-        let result = walk(path);
-
-        if result.as_ref().is_err_and(|error| {
-            error.kind() == std::io::ErrorKind::PermissionDenied && error.raw_os_error().is_none()
-        }) && let Ok(canonical) = self.resolve(path)
-        {
-            return walk(&canonical);
+        for name in path.parent().into_iter().flat_map(Path::components) {
+            let directory = above.as_ref().unwrap_or(&self.directory);
+            above = Some(directory.open_dir_nofollow(name)?);
         }
 
-        result
+        operation(
+            above.as_ref().unwrap_or(&self.directory),
+            path.file_name().unwrap_or_else(|| ".".as_ref()).as_ref(),
+        )
     }
 
     pub(crate) fn open(&self, path: &Path) -> std::io::Result<std::fs::File> {
-        self.access(path, |relative| self.open_regular(relative))
-    }
+        self.walk(path, |directory, name| {
+            let file = open_regular(directory, name)?;
 
-    /// Opening a FIFO waits for a writer, which would keep the thread for good.
-    #[cfg(unix)]
-    fn open_regular(&self, relative: &Path) -> std::io::Result<std::fs::File> {
-        use cap_std::fs::OpenOptionsExt as _;
-
-        let mut options = cap_std::fs::OpenOptions::new();
-        options.read(true);
-
-        let file = match self
-            .directory
-            .open_with(relative, options.clone().custom_flags(libc::O_NONBLOCK))
-        {
-            // Only a regular file can be leased, and its holder has to let go.
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                self.directory.open_with(relative, &options)?
+            if is_link(&file.metadata()?) {
+                return Err(std::io::ErrorKind::NotFound.into());
             }
-            opened => opened?,
-        };
 
-        if file.metadata()?.is_file() {
             Ok(file.into_std())
-        } else {
-            Err(std::io::ErrorKind::NotFound.into())
-        }
-    }
-
-    #[cfg(not(unix))]
-    fn open_regular(&self, relative: &Path) -> std::io::Result<std::fs::File> {
-        self.directory
-            .open(relative)
-            .map(cap_std::fs::File::into_std)
+        })
     }
 
     /// Opens a regular file whose path the kernel has cached, without waiting.
@@ -150,8 +117,8 @@ impl Root {
     /// and everything a caller hears about a failure comes from there. That
     /// covers a kernel or a sandbox without `openat2` or `RESOLVE_CACHED`.
     ///
-    /// The path is confined as cap-std confines it. Mounts beneath the root are
-    /// left to [`Self::open`] too, as their filesystems were not checked.
+    /// Links are refused as [`Self::open`] refuses them. Mounts beneath the root
+    /// are left to it too, as their filesystems were not checked.
     #[cfg(target_os = "linux")]
     pub(crate) fn open_now(&self, path: &Path) -> Option<std::fs::File> {
         use rustix::fs::{Mode, OFlags, ResolveFlags};
@@ -168,7 +135,7 @@ impl Root {
             OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOCTTY | OFlags::NONBLOCK,
             Mode::empty(),
             ResolveFlags::BENEATH
-                | ResolveFlags::NO_MAGICLINKS
+                | ResolveFlags::NO_SYMLINKS
                 | ResolveFlags::NO_XDEV
                 | ResolveFlags::CACHED,
         )
@@ -176,7 +143,8 @@ impl Root {
         .ok()?;
 
         // `NONBLOCK` means nothing to a regular file, and only to one.
-        if !file.metadata().ok()?.is_file() {
+        let metadata = file.metadata().ok()?;
+        if !metadata.is_file() || std::os::unix::fs::MetadataExt::nlink(&metadata) > 1 {
             return None;
         }
 
@@ -194,12 +162,56 @@ impl Root {
     }
 
     pub(crate) fn open_dir(&self, path: &Path) -> std::io::Result<cap_std::fs::Dir> {
-        self.access(path, |relative| self.directory.open_dir(relative))
+        self.walk(path, |directory, name| directory.open_dir_nofollow(name))
     }
 
+    /// # Errors
+    ///
+    /// [`std::io::ErrorKind::NotFound`] for a link, besides what the disk says.
     pub(crate) fn metadata(&self, path: &Path) -> std::io::Result<cap_std::fs::Metadata> {
-        self.access(path, |relative| self.directory.metadata(relative))
+        let metadata = self.walk(path, |directory, name| directory.symlink_metadata(name))?;
+
+        if is_link(&metadata) {
+            return Err(std::io::ErrorKind::NotFound.into());
+        }
+
+        Ok(metadata)
     }
+}
+
+/// Whether this is a symlink, or a file with other hard links. A directory's
+/// links are its own and its children's `..`.
+pub(crate) fn is_link(metadata: &cap_std::fs::Metadata) -> bool {
+    metadata.is_symlink() || !metadata.is_dir() && cap_fs_ext::MetadataExt::nlink(metadata) > 1
+}
+
+/// Opening a FIFO waits for a writer, which would keep the thread for good.
+#[cfg(unix)]
+fn open_regular(directory: &cap_std::fs::Dir, name: &Path) -> std::io::Result<cap_std::fs::File> {
+    use cap_std::fs::OpenOptionsExt as _;
+
+    let mut options = cap_std::fs::OpenOptions::new();
+    options.read(true).follow(FollowSymlinks::No);
+
+    let file = match directory.open_with(name, options.clone().custom_flags(libc::O_NONBLOCK)) {
+        // Only a regular file can be leased, and its holder has to let go.
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+            directory.open_with(name, &options)?
+        }
+        opened => opened?,
+    };
+
+    if file.metadata()?.is_file() {
+        Ok(file)
+    } else {
+        Err(std::io::ErrorKind::NotFound.into())
+    }
+}
+
+#[cfg(not(unix))]
+fn open_regular(directory: &cap_std::fs::Dir, name: &Path) -> std::io::Result<cap_std::fs::File> {
+    let mut options = cap_std::fs::OpenOptions::new();
+    directory.open_with(name, options.read(true).follow(FollowSymlinks::No))
 }
 
 /// Whether `directory` is on a filesystem that opens a cached file from memory.
@@ -348,10 +360,10 @@ pub fn key_of(base: &Path, path: &Path) -> Option<String> {
 
 /// Whether `canonical` is `path` itself.
 ///
-/// False when resolving went through a symlink. On Windows, where the
-/// filesystem is case-insensitive and canonicalisation restores the on-disk
-/// case, a path that differs only by ASCII case still is; a non-ASCII case
-/// difference counts as an alias, which only costs the client a cache entry.
+/// On Windows, where the filesystem is case-insensitive and canonicalisation
+/// restores the on-disk case, a path that differs only by ASCII case still is; a
+/// non-ASCII case difference, or a short name, counts as an alias, which only
+/// costs the client a cache entry.
 pub fn spells(canonical: &Path, path: &Path) -> bool {
     canonical == path
         || cfg!(windows)
@@ -426,48 +438,6 @@ mod tests {
         assert!(rejected("file.txt:hidden"));
     }
 
-    /// The code the filesystem denies access with.
-    #[cfg(unix)]
-    const ACCESS_DENIED: i32 = libc::EACCES;
-
-    #[cfg(windows)]
-    const ACCESS_DENIED: i32 = windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED.cast_signed();
-
-    /// How many times `access` walks the root for an operation that always
-    /// fails with `error`.
-    fn walks(error: impl Fn() -> std::io::Error) -> usize {
-        let temp = tempfile::tempdir().unwrap();
-        let base = std::fs::canonicalize(temp.path()).unwrap();
-        std::fs::write(base.join("file"), b"x").unwrap();
-        let root = Root::new(&base).unwrap();
-        let result = root.access(Path::new("file"), |_| Err::<(), _>(error()));
-        assert_eq!(
-            result.unwrap_err().kind(),
-            std::io::ErrorKind::PermissionDenied
-        );
-        root.walks.load(std::sync::atomic::Ordering::Relaxed)
-    }
-
-    #[test]
-    fn a_denial_by_the_filesystem_is_not_retried() {
-        assert_eq!(
-            walks(|| std::io::Error::from_raw_os_error(ACCESS_DENIED)),
-            1
-        );
-    }
-
-    #[test]
-    fn an_escape_refused_by_the_root_is_retried_once() {
-        let escape = || {
-            std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                "a path led outside of the filesystem",
-            )
-        };
-        // Its path is resolved in between.
-        assert_eq!(walks(escape), 3);
-    }
-
     #[cfg(target_os = "linux")]
     mod open_now {
         use super::*;
@@ -475,9 +445,6 @@ mod tests {
         use std::collections::BTreeSet;
         use std::io::Read as _;
         use std::os::unix::fs::symlink;
-
-        /// What an open came to: the file's bytes, or why there are none.
-        type Outcome = Result<String, std::io::ErrorKind>;
 
         fn text(mut file: std::fs::File) -> String {
             let mut text = String::new();
@@ -522,42 +489,58 @@ mod tests {
 
         #[test]
         fn a_cached_file_is_opened() {
-            let (_temp, base, root) = tree();
-            link("dir", &base.join("link"));
-
-            for path in ["dir/file", "link/file"] {
-                assert_eq!(
-                    root.open_now(Path::new(path)).map(text).as_deref(),
-                    Some("inside"),
-                    "{path}"
-                );
-            }
+            let (_temp, _, root) = tree();
+            let file = root.open_now(Path::new("dir/file"));
+            assert_eq!(file.map(text).as_deref(), Some("inside"));
         }
 
         #[test]
-        fn nothing_outside_the_root_is_opened() {
+        fn no_link_is_opened_wherever_it_leads() {
             let (_temp, base, root) = tree();
             let outside = base.with_file_name("outside");
             link(&outside, &base.join("absolute"));
             link("../outside", &base.join("relative"));
             link("../../outside/file", &base.join("dir/file link"));
             link("/proc/self/root", &base.join("magic"));
+            link("dir", &base.join("within"));
+            std::fs::hard_link(outside.join("file"), base.join("hard")).unwrap();
 
             let magic = format!("magic{}/file", outside.display());
 
             for path in [
-                "../outside/file",
-                "dir/../../outside/file",
                 "absolute/file",
                 "relative/file",
                 "dir/file link",
                 &magic,
+                "within/file",
+                "hard",
             ] {
-                let led_to = std::fs::read_to_string(base.join(path)).unwrap();
-                assert_eq!(led_to, "outside");
-                assert!(root.open_now(Path::new(path)).is_none(), "{path}");
+                assert!(std::fs::read_to_string(base.join(path)).is_ok());
+                let path = Path::new(path);
+                assert!(root.open_now(path).is_none(), "{}", path.display());
+
+                for error in [
+                    root.open(path).unwrap_err(),
+                    root.metadata(path).unwrap_err(),
+                ] {
+                    assert_eq!(AppError::from(error), AppError::NotFound);
+                }
             }
-            assert!(root.open_now(&outside.join("file")).is_none());
+        }
+
+        #[test]
+        fn nothing_above_the_root_is_opened() {
+            let (_temp, base, root) = tree();
+            let outside = base.with_file_name("outside/file");
+
+            for path in [
+                Path::new("../outside/file"),
+                Path::new("dir/../../outside/file"),
+                &outside,
+            ] {
+                assert!(root.open_now(path).is_none(), "{}", path.display());
+                assert!(root.open(path).is_err(), "{}", path.display());
+            }
         }
 
         #[test]
@@ -655,53 +638,39 @@ mod tests {
                 ("in", "dir"),
             ];
             let mut now = BTreeSet::<Option<String>>::new();
-            let mut waited = BTreeSet::<Outcome>::new();
+            let mut waited = Vec::new();
 
-            // How many steps are done by the first look, by when the root asks
-            // where the path leads, and by the second look.
+            // How many steps are done by when the directory is opened, and by
+            // when the file is.
             for first in 0..=STEPS.len() {
-                for asked in first..=STEPS.len() {
-                    for second in asked..=STEPS.len() {
-                        let (_temp, base, root) = tree();
-                        link("../outside", &base.join("out"));
-                        link(base.join("old"), &base.join("in"));
-                        let path = Path::new("dir/file");
-                        let done = Cell::new(0);
-                        let swap = |until| {
-                            for (from, to) in &STEPS[done.replace(until)..until] {
-                                std::fs::rename(base.join(from), base.join(to)).unwrap();
-                            }
-                        };
-                        let looks = Cell::new(0);
+                for second in first..=STEPS.len() {
+                    let (_temp, base, root) = tree();
+                    link("../outside", &base.join("out"));
+                    link(base.join("old"), &base.join("in"));
+                    let path = Path::new("dir/file");
+                    let done = Cell::new(0);
+                    let swap = |until| {
+                        for (from, to) in &STEPS[done.replace(until)..until] {
+                            std::fs::rename(base.join(from), base.join(to)).unwrap();
+                        }
+                    };
 
-                        swap(first);
-                        now.insert(root.open_now(path).map(text));
-                        let opened = root.access(path, |relative| {
-                            if looks.replace(looks.get() + 1) == 1 {
-                                swap(second);
-                            }
-                            let opened = root.directory.open(relative);
-                            if looks.get() == 1 {
-                                swap(asked);
-                            }
-                            opened.map(cap_std::fs::File::into_std)
-                        });
-                        waited.insert(opened.map(text).map_err(|error| error.kind()));
-                    }
+                    swap(first);
+                    now.insert(root.open_now(path).map(text));
+                    let opened = root.walk(path, |directory, name| {
+                        swap(second);
+                        open_regular(directory, name).map(cap_std::fs::File::into_std)
+                    });
+                    waited.push(opened.map(text).map_err(AppError::from));
                 }
             }
 
             let inside = || "inside".to_owned();
             assert_eq!(now, [None, Some(inside())].into());
-            assert_eq!(
-                waited,
-                [
-                    Ok(inside()),
-                    Err(std::io::ErrorKind::NotFound),
-                    Err(std::io::ErrorKind::PermissionDenied),
-                ]
-                .into()
-            );
+            assert!(waited.contains(&Ok(inside())));
+            assert!(waited.contains(&Err(AppError::NotFound)));
+            waited.retain(|opened| ![Ok(inside()), Err(AppError::NotFound)].contains(opened));
+            assert_eq!(waited, []);
         }
     }
 

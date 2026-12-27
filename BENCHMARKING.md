@@ -147,8 +147,7 @@ socket work. If it does not, a cache tier is missing. Measured this way,
 250-request run of `/get_dir_info` against a 3000-file directory — zero
 marginal filesystem syscalls per warm request. The same test against
 `master` as it then was showed exactly +1 `statx` and +3 `lstat` per additional
-request, from `canonicalize` walking path components on every hit regardless
-of cache state.
+request, whatever the cache held.
 
 ## perf / hardware counters may not be available at all
 

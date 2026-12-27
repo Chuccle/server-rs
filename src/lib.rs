@@ -527,8 +527,7 @@ mod tests {
     }
 
     // A path answered before must never authorise a later open through a replaced
-    // ancestor. Exercise the router and collect the body: checking only a
-    // canonicalisation helper would miss the open that serves it.
+    // ancestor.
     #[tokio::test]
     async fn warm_streamed_paths_cannot_escape_through_a_replaced_ancestor() {
         let root = tempfile::tempdir().unwrap();
@@ -584,7 +583,7 @@ mod tests {
                     .unwrap();
                 assert_eq!(
                     response.status(),
-                    http::StatusCode::FORBIDDEN,
+                    http::StatusCode::NOT_FOUND,
                     "{method} {path}"
                 );
                 assert!(!response.headers().contains_key(http::header::ETAG));
@@ -593,91 +592,68 @@ mod tests {
         }
     }
 
-    // A path's metadata can be answered without loading its content or its own
-    // listing. Both subsequent cache loaders must use the root boundary.
+    // Whether something is there, is a file, or could be a name at all is asked
+    // through a link out of the root, and each answer has to be the same.
     #[tokio::test]
-    async fn warm_metadata_paths_confine_resident_and_directory_loaders() {
+    async fn an_answer_does_not_tell_what_is_outside() {
         let root = tempfile::tempdir().unwrap();
         let outside = tempfile::tempdir().unwrap();
-        fs::create_dir_all(root.path().join("dir/sub")).unwrap();
-        fs::create_dir(outside.path().join("sub")).unwrap();
-        fs::write(root.path().join("dir/file.txt"), b"inside").unwrap();
-        fs::write(outside.path().join("file.txt"), b"outside secret").unwrap();
-        fs::write(outside.path().join("sub/secret.txt"), b"secret").unwrap();
+        fs::write(outside.path().join("file"), b"outside secret").unwrap();
+        link_dir(outside.path(), &root.path().join("link"));
         let state = Arc::new(AppState::new(root.path(), utils::cache::Config::default()).unwrap());
         let app = build_router(state);
-        for path in ["dir/file.txt", "dir/sub"] {
-            let response = app
-                .clone()
-                .oneshot(
-                    Request::builder()
-                        .uri(format!("/get_dir_entry_info?path={path}"))
-                        .body(Body::empty())
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
-            assert_eq!(response.status(), http::StatusCode::OK);
-        }
-        fs::rename(root.path().join("dir"), root.path().join("old")).unwrap();
-        link_dir(outside.path(), &root.path().join("dir"));
-        for uri in [
-            "/get_file?path=dir/file.txt",
-            "/get_dir_info?path=dir/sub",
-            "/get_dir_info?path=dir/sub&subtree=64",
-        ] {
-            let response = app
-                .clone()
-                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
-                .await
-                .unwrap();
-            assert_eq!(response.status(), http::StatusCode::FORBIDDEN, "{uri}");
+        let long = "a".repeat(300);
+        for endpoint in ["get_file", "get_dir_entry_info", "get_dir_info"] {
+            for path in ["", "/file", "/file/below", "/missing", &format!("/{long}")] {
+                let uri = format!("/{endpoint}?path=link{path}");
+                let response = app
+                    .clone()
+                    .oneshot(Request::builder().uri(&uri).body(Body::empty()).unwrap())
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), http::StatusCode::NOT_FOUND, "{uri}");
+            }
         }
     }
 
-    // Rejection must be about leaving the export namespace. A cached name
-    // replaced with a symlink to another in-root directory remains usable.
+    // What only Windows would read as a way out of the root.
+    #[cfg(windows)]
     #[tokio::test]
-    async fn warm_streamed_paths_accept_in_root_ancestor_replacements() {
-        for absolute in [false, true] {
-            let root = tempfile::tempdir().unwrap();
-            fs::create_dir(root.path().join("dir")).unwrap();
-            fs::write(root.path().join("dir/file.txt"), b"inside").unwrap();
-            let state = Arc::new(
-                AppState::new(
-                    root.path(),
-                    utils::cache::Config {
-                        max_resident_file_bytes: 0,
-                        ..utils::cache::Config::default()
-                    },
-                )
-                .unwrap(),
-            );
-            let app = build_router(state);
-            let request = || {
-                Request::builder()
-                    .uri("/get_file?path=dir/file.txt")
-                    .body(Body::empty())
-                    .unwrap()
-            };
-            let response = app.clone().oneshot(request()).await.unwrap();
-            assert_eq!(response.status(), http::StatusCode::OK);
-            // Windows refuses to rename a directory while a file in it is
-            // open, and the streamed body holds the file until it is dropped.
-            drop(response);
-            fs::rename(root.path().join("dir"), root.path().join("moved")).unwrap();
-            let target = if absolute {
-                root.path().join("moved")
-            } else {
-                "moved".into()
-            };
-            link_dir(&target, &root.path().join("dir"));
-            let response = app.oneshot(request()).await.unwrap();
-            assert_eq!(response.status(), http::StatusCode::OK);
-            assert_eq!(
-                response.into_body().collect().await.unwrap().to_bytes(),
-                "inside"
-            );
+    async fn a_junction_stream_or_device_does_not_lead_outside() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        fs::create_dir(root.path().join("dir")).unwrap();
+        fs::write(root.path().join("dir/file"), b"inside").unwrap();
+        fs::write(outside.path().join("file"), b"outside secret").unwrap();
+        for (link, target) in [
+            ("in", root.path().join("dir")),
+            ("out", outside.path().into()),
+        ] {
+            let made = std::process::Command::new("cmd")
+                .args(["/c", "mklink", "/J"])
+                .args([&root.path().join(link), &target])
+                .status()
+                .unwrap();
+            assert!(made.success());
+        }
+        let state = Arc::new(AppState::new(root.path(), utils::cache::Config::default()).unwrap());
+        let app = build_router(state);
+        for (path, status) in [
+            ("in/file", http::StatusCode::NOT_FOUND),
+            ("out/file", http::StatusCode::NOT_FOUND),
+            ("out/missing", http::StatusCode::NOT_FOUND),
+            ("dir/file::$DATA", http::StatusCode::FORBIDDEN),
+            ("C:/Windows/win.ini", http::StatusCode::FORBIDDEN),
+            ("NUL", http::StatusCode::NOT_FOUND),
+            ("dir/CON", http::StatusCode::NOT_FOUND),
+        ] {
+            let uri = format!("/get_file?path={path}");
+            let response = app
+                .clone()
+                .oneshot(Request::builder().uri(&uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), status, "{path}");
         }
     }
 
@@ -1774,109 +1750,70 @@ mod tests {
             );
         }
 
-        // The driver opens an entry by the size and kind its listing gave.
         #[tokio::test]
-        async fn a_listing_gives_what_a_symlink_leads_to() {
+        async fn no_link_is_listed_or_served() {
             let temp = tempfile::tempdir().unwrap();
             let outside = tempfile::tempdir().unwrap();
             let state = setup_test_env(temp.path());
             let links = temp.path().join("links");
             fs::create_dir(&links).unwrap();
             fs::write(links.join("plain"), b"x").unwrap();
-            link_file(&temp.path().join("test_file.txt"), &links.join("absolute"));
-            link_file(
-                &std::path::Path::new("..").join("test_file.txt"),
-                &links.join("relative"),
-            );
+            fs::write(outside.path().join("file"), b"outside secret").unwrap();
+            let file = temp.path().join("test_file.txt");
+            link_file(&file, &links.join("absolute"));
             link_file(std::path::Path::new("plain"), &links.join("beside"));
+            link_file(std::path::Path::new("absent"), &links.join("dangling"));
+            link_file(std::path::Path::new("loop"), &links.join("loop"));
             link_dir(&temp.path().join("test_dir"), &links.join("folder"));
             link_dir(outside.path(), &links.join("escaping"));
-            link_file(std::path::Path::new("absent"), &links.join("dangling"));
+            fs::hard_link(outside.path().join("file"), links.join("hard")).unwrap();
 
-            let sizes = |bytes: &[u8]| {
-                let listing = flatbuffers::root::<Directory>(bytes).unwrap();
-                let folders = listing.subdirectories().unwrap();
-                let folders = folders.iter().map(|entry| entry.name().unwrap().to_owned());
-                let files = listing.files().unwrap();
-                let files = files
+            for uri in ["path=links", "path=links&subtree=64"] {
+                let app = build_router(state.clone());
+                let request = Request::builder()
+                    .uri(format!("/get_dir_info?{uri}"))
+                    .body(Body::empty())
+                    .unwrap();
+                let resp = app.oneshot(request).await.unwrap();
+                assert!(!no_store(&resp), "{uri}");
+
+                let bytes = resp.collect().await.unwrap().to_bytes();
+                let listing = flatbuffers::root::<Directory>(&bytes).unwrap();
+                assert_eq!(listing.subdirectories().unwrap().len(), 0);
+                let names: Vec<_> = listing
+                    .files()
+                    .unwrap()
                     .iter()
-                    .filter(|entry| !["dangling", "escaping"].contains(&entry.name().unwrap()))
-                    .map(|entry| (entry.name().unwrap().to_owned(), entry.size()));
-
-                (
-                    folders.collect::<Vec<_>>(),
-                    files.collect::<std::collections::BTreeMap<_, _>>(),
-                )
-            };
-            let expected = |size| {
-                (
-                    vec!["folder".to_owned()],
-                    [
-                        ("absolute", size),
-                        ("beside", 1),
-                        ("plain", 1),
-                        ("relative", size),
-                    ]
-                    .map(|(name, size)| (name.to_owned(), size))
-                    .into(),
-                )
-            };
-
-            for size in [12, 3] {
-                fs::write(temp.path().join("test_file.txt"), vec![b'x'; size]).unwrap();
-
-                // Nothing the listing is made of changed with the target, so
-                // no client may keep it.
-                for uri in ["path=links", "path=links&subtree=64"] {
-                    let app = build_router(state.clone());
-                    let request = Request::builder()
-                        .uri(format!("/get_dir_info?{uri}"))
-                        .body(Body::empty())
-                        .unwrap();
-                    let resp = app.oneshot(request).await.unwrap();
-                    assert_eq!(resp.status(), http::StatusCode::OK);
-                    assert!(no_store(&resp), "{uri}");
-
-                    let bytes = resp.collect().await.unwrap().to_bytes();
-                    assert_eq!(sizes(&bytes), expected(size as u64), "{uri}");
-                    let listing = flatbuffers::root::<Directory>(&bytes).unwrap();
-                    assert!(
-                        listing
-                            .descendants()
-                            .is_none_or(|beneath| beneath.is_empty())
-                    );
-                }
+                    .map(|entry| entry.name().unwrap())
+                    // A Windows listing does not tell it from another file.
+                    .filter(|name| !cfg!(windows) || *name != "hard")
+                    .collect();
+                assert_eq!(names, ["plain"], "{uri}");
             }
 
-            // What is beside them is still answered from the cached listing.
-            assert!(state.store.has_directory(&canonical(&state, "links")));
-            let (_, freshness) = state.store.entry_metadata("links/plain").await.unwrap();
-            assert_eq!(freshness, utils::cache::Freshness::Vouched);
-            let (_, freshness) = state.store.entry_metadata("links/beside").await.unwrap();
-            assert_eq!(freshness, utils::cache::Freshness::Unvouched);
-        }
-
-        // One would make the whole answer no-store. The rest keeps its places.
-        #[tokio::test]
-        async fn a_subtree_leaves_out_a_listing_with_a_symlink_in_it() {
-            let temp = tempfile::tempdir().unwrap();
-            let state = setup_test_env(temp.path());
-            link_file(
-                &temp.path().join("test_file.txt"),
-                &temp.path().join("other_test_dir/link"),
-            );
-
-            let resp = subtree_of(&state, "").await;
-            assert!(!no_store(&resp));
-
-            let bytes = resp.collect().await.unwrap().to_bytes();
-            assert_eq!(
-                descendants(&bytes),
-                vec![
-                    (0, 1, "test_dir".to_owned(), 2),
-                    (1, 0, "nested_test_dir".to_owned(), 1),
-                ]
-            );
+            for path in [
+                "absolute",
+                "beside",
+                "dangling",
+                "loop",
+                "loop/file",
+                "folder",
+                "folder/file_in_dir.txt",
+                "escaping",
+                "escaping/file",
+                "hard",
+            ] {
+                for endpoint in ["get_file", "get_dir_info", "get_dir_entry_info"] {
+                    let uri = format!("/{endpoint}?path=links/{path}");
+                    if cfg!(windows) && uri == "/get_dir_entry_info?path=links/hard" {
+                        continue;
+                    }
+                    let app = build_router(state.clone());
+                    let request = Request::builder().uri(&uri).body(Body::empty()).unwrap();
+                    let resp = app.oneshot(request).await.unwrap();
+                    assert_eq!(resp.status(), http::StatusCode::NOT_FOUND, "{uri}");
+                }
+            }
         }
 
         #[tokio::test]
@@ -1897,33 +1834,6 @@ mod tests {
             assert_eq!(
                 descendants(&bytes),
                 vec![(0, 0, "other_test_dir".to_owned(), 0)]
-            );
-        }
-
-        #[tokio::test]
-        async fn a_subtree_leaves_out_a_listing_reached_through_a_symlink() {
-            // The cached root listing names other_test_dir as a directory,
-            // but it now resolves into test_dir, which the watcher would
-            // report under test_dir's name.
-            let temp = tempfile::tempdir().unwrap();
-            let state = setup_test_env(temp.path());
-            state.store.directory_listing("").await.unwrap();
-            fs::remove_dir(temp.path().join("other_test_dir")).unwrap();
-            link_dir(
-                &temp.path().join("test_dir"),
-                &temp.path().join("other_test_dir"),
-            );
-
-            let resp = subtree_of(&state, "").await;
-            assert!(!no_store(&resp));
-
-            let bytes = resp.collect().await.unwrap().to_bytes();
-            assert_eq!(
-                descendants(&bytes),
-                vec![
-                    (0, 1, "test_dir".to_owned(), 2),
-                    (1, 0, "nested_test_dir".to_owned(), 1),
-                ]
             );
         }
 
@@ -2987,26 +2897,6 @@ mod tests {
             }
         }
 
-        /// A symlink loop resolves to nothing.
-        #[tokio::test]
-        async fn a_symlink_loop_is_not_found() {
-            let temp = tempfile::tempdir().unwrap();
-            let state = setup_test_env(temp.path());
-            for (link, target) in [("one", "two"), ("two", "one")] {
-                #[cfg(unix)]
-                std::os::unix::fs::symlink(target, temp.path().join(link)).unwrap();
-                #[cfg(windows)]
-                std::os::windows::fs::symlink_dir(target, temp.path().join(link)).unwrap();
-            }
-            for path in ["one", "one/file.txt"] {
-                assert_eq!(
-                    statuses(Arc::clone(&state), path).await,
-                    [http::StatusCode::NOT_FOUND; 3],
-                    "{path}"
-                );
-            }
-        }
-
         #[tokio::test]
         #[cfg(unix)]
         async fn test_permission_denied() {
@@ -3059,88 +2949,6 @@ mod tests {
                 <fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o755),
             )
             .unwrap();
-        }
-
-        #[tokio::test]
-        async fn test_symlink_handling() {
-            let temp = tempfile::tempdir().unwrap();
-
-            let temp_dir = temp.path();
-
-            let state = setup_test_env(temp_dir);
-
-            // Create test file and valid symlink within base directory
-            let target_path = temp_dir.join("target_file.txt");
-            File::create(&target_path)
-                .unwrap()
-                .write_all(b"valid content")
-                .unwrap();
-
-            let valid_symlink = temp_dir.join("valid_link.txt");
-            #[cfg(unix)]
-            std::os::unix::fs::symlink(&target_path, &valid_symlink).unwrap();
-            #[cfg(windows)]
-            std::os::windows::fs::symlink_file(&target_path, &valid_symlink).unwrap();
-
-            // Create malicious symlink pointing outside base directory
-            let outside_path = temp_dir.parent().unwrap().join("secret.txt");
-            File::create(&outside_path)
-                .unwrap()
-                .write_all(b"protected")
-                .unwrap();
-
-            let malicious_symlink = temp_dir.join("malicious_link.txt");
-            #[cfg(unix)]
-            std::os::unix::fs::symlink("../secret.txt", &malicious_symlink).unwrap();
-            #[cfg(windows)]
-            std::os::windows::fs::symlink_file("..\\secret.txt", &malicious_symlink).unwrap();
-
-            let mut app = Router::new()
-                .route("/get_file", axum::routing::get(get_file_handler))
-                .route(
-                    "/get_dir_entry_info",
-                    axum::routing::get(get_dir_entry_info_handler),
-                )
-                .with_state(state);
-
-            // Test valid symlink
-            let req = Request::builder()
-                .uri("/get_file?path=valid_link.txt")
-                .method("GET")
-                .body(Body::empty())
-                .unwrap();
-
-            let resp = app.call(req).await.unwrap();
-            assert_eq!(resp.status(), http::StatusCode::OK);
-            let bytes = resp.collect().await.unwrap().to_bytes();
-            assert_eq!(bytes, "valid content");
-
-            // Test malicious symlink
-            let req = Request::builder()
-                .uri("/get_file?path=malicious_link.txt")
-                .method("GET")
-                .body(Body::empty())
-                .unwrap();
-            let resp = app.call(req).await.unwrap();
-            assert_eq!(resp.status(), http::StatusCode::FORBIDDEN);
-
-            // Test valid symlink
-            let req = Request::builder()
-                .uri("/get_dir_entry_info?path=valid_link.txt")
-                .method("GET")
-                .body(Body::empty())
-                .unwrap();
-            let resp = app.call(req).await.unwrap();
-            assert_eq!(resp.status(), http::StatusCode::OK);
-
-            // Test malicious symlink
-            let req = Request::builder()
-                .uri("/get_dir_entry_info?path=malicious_link.txt")
-                .method("GET")
-                .body(Body::empty())
-                .unwrap();
-            let resp = app.call(req).await.unwrap();
-            assert_eq!(resp.status(), http::StatusCode::FORBIDDEN);
         }
     }
 
@@ -3334,56 +3142,6 @@ mod tests {
             utils::cache::handle_fs_events(&events, &state.store).await;
 
             assert!(!state.store.has_directory(&root));
-        }
-
-        // Replacing a symlink changes what every path through it resolves to,
-        // though none of those paths ends under the symlink.
-        #[tokio::test]
-        async fn retargeting_a_symlink_shows_through_it() {
-            let temp = tempfile::tempdir().unwrap();
-            let state = setup_test_env(temp.path());
-            for (directory, contents) in [("a", "first"), ("b", "second")] {
-                fs::create_dir(temp.path().join(directory)).unwrap();
-                fs::write(temp.path().join(directory).join("f.txt"), contents).unwrap();
-            }
-            let link = state.store.base().join("link");
-            #[cfg(unix)]
-            std::os::unix::fs::symlink("a", &link).unwrap();
-            #[cfg(windows)]
-            std::os::windows::fs::symlink_dir("a", &link).unwrap();
-            let app = build_router(Arc::clone(&state));
-            let read = || async {
-                let response = app
-                    .clone()
-                    .oneshot(
-                        Request::builder()
-                            .uri("/get_file?path=link/f.txt")
-                            .body(Body::empty())
-                            .unwrap(),
-                    )
-                    .await
-                    .unwrap();
-                response.into_body().collect().await.unwrap().to_bytes()
-            };
-            assert_eq!(read().await, "first");
-
-            #[cfg(unix)]
-            {
-                fs::remove_file(&link).unwrap();
-                std::os::unix::fs::symlink("b", &link).unwrap();
-            }
-            #[cfg(windows)]
-            {
-                fs::remove_dir(&link).unwrap();
-                std::os::windows::fs::symlink_dir("b", &link).unwrap();
-            }
-            let events = [
-                event(EventKind::Remove(RemoveKind::Any), &[&link]),
-                event(EventKind::Create(CreateKind::Any), &[&link]),
-            ];
-            utils::cache::handle_fs_events(&events, &state.store).await;
-
-            assert_eq!(read().await, "second");
         }
 
         #[tokio::test]
@@ -3831,7 +3589,6 @@ mod tests {
             let outside = tempfile::tempdir().unwrap();
             let state = setup_test_env(temp.path());
             let (file, other) = ("test_dir/file_in_dir.txt", outside.path().join("name"));
-            fs::hard_link(temp.path().join(file), &other).unwrap();
             state.store.go_live();
             let (epoch, mut since) = (state.store.feed().epoch(), 1);
 
@@ -3839,7 +3596,9 @@ mod tests {
 
             for bytes in ["new", "newer"] {
                 content(&state, file).await;
+                fs::hard_link(temp.path().join(file), &other).unwrap();
                 fs::write(&other, bytes).unwrap();
+                fs::remove_file(&other).unwrap();
                 tokio::time::sleep(KEPT_FOR + SLACK).await;
                 assert_eq!(content(&state, file).await, bytes);
 
@@ -4048,35 +3807,26 @@ mod tests {
             .expect("every name should be reported, and no other");
         }
 
-        #[cfg(unix)]
+        // Whether a changed path is still there is looked at after the change,
+        // by when its directory may have become a link out of the root.
         #[tokio::test]
-        async fn a_write_through_one_hard_link_reaches_the_others() {
+        async fn a_change_is_not_looked_up_outside() {
             let (temp, state) = live(utils::cache::Config::default());
             let epoch = state.store.feed().epoch();
-            let link = "other_test_dir/link";
-            fs::hard_link(
-                temp.path().join("test_dir/file_in_dir.txt"),
-                temp.path().join(link),
-            )
-            .unwrap();
-            state.store.file_content(link).await.unwrap();
-            state
-                .store
-                .directory_listing("other_test_dir")
-                .await
-                .unwrap();
-
-            fs::write(temp.path().join("test_dir/file_in_dir.txt"), b"new").unwrap();
-            let events = [modified(&state, "test_dir/file_in_dir.txt")];
-            utils::cache::handle_fs_events(&events, &state.store).await;
-
-            assert!(!state.store.has_content(&canonical(&state, link)));
-            assert!(
-                !state
-                    .store
-                    .has_directory(&canonical(&state, "other_test_dir"))
+            let outside = tempfile::tempdir().unwrap();
+            fs::write(outside.path().join("file_in_dir.txt"), b"outside").unwrap();
+            let file = removed(&state, "test_dir/file_in_dir.txt");
+            fs::remove_dir(temp.path().join("test_dir")).unwrap();
+            link_dir(outside.path(), &temp.path().join("test_dir"));
+            let link = event(
+                EventKind::Create(CreateKind::Any),
+                &[&canonical(&state, "test_dir")],
             );
-            assert!(poll(&state, epoch, 0).await.reset);
+
+            utils::cache::handle_fs_events(&[file, link], &state.store).await;
+
+            let batch = poll(&state, epoch, 0).await;
+            assert_eq!(batch.removed, ["test_dir", "test_dir/file_in_dir.txt"]);
         }
 
         // Warm every cache, then send the error through the server's own loop.
@@ -4305,23 +4055,6 @@ mod tests {
             assert!(!no_store(
                 &get(&state, "/get_dir_entry_info?path=test_dir/file_in_dir.txt").await
             ));
-        }
-
-        #[tokio::test]
-        async fn an_answer_reached_through_a_symlink_is_never_vouched_for() {
-            // The watcher names the target; a client caching under the link's
-            // name would never hear about it.
-            let (temp, state) = live(utils::cache::Config::default());
-            link_dir(&temp.path().join("test_dir"), &temp.path().join("alias"));
-
-            assert!(no_store(&get(&state, "/get_dir_info?path=alias").await));
-            assert!(no_store(
-                &get(&state, "/get_dir_entry_info?path=alias/file_in_dir.txt").await
-            ));
-            assert!(no_store(
-                &get(&state, "/get_file?path=alias/file_in_dir.txt").await
-            ));
-            assert!(!no_store(&get(&state, "/get_dir_info?path=test_dir").await));
         }
     }
 }
