@@ -19,13 +19,15 @@ impl Representation {
     pub fn of(path: &std::path::Path, metadata: &std::fs::Metadata, len: u64) -> Self {
         let modified = metadata.modified().ok().map(truncate_to_seconds);
 
-        let content_type =
-            HeaderValue::from_str(mime_guess::from_path(path).first_or_octet_stream().as_ref())
-                .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
+        let content_type = HeaderValue::from_static(
+            mime_guess::from_path(path)
+                .first_raw()
+                .unwrap_or("application/octet-stream"),
+        );
 
         let last_modified = modified
             .map(httpdate::fmt_http_date)
-            .and_then(|date| HeaderValue::from_str(&date).ok());
+            .and_then(|date| HeaderValue::try_from(date).ok());
 
         let etag = metadata
             .modified()
@@ -33,7 +35,7 @@ impl Representation {
             .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
             .and_then(|since| {
                 let (seconds, nanos) = (since.as_secs(), since.subsec_nanos());
-                HeaderValue::from_str(&format!("\"{seconds:x}.{nanos:08x}-{len:x}\"")).ok()
+                HeaderValue::try_from(format!("\"{seconds:x}.{nanos:08x}-{len:x}\"")).ok()
             });
 
         Self {
