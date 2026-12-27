@@ -3,7 +3,6 @@ fn main() {
 
     let out_dir = std::env::var("OUT_DIR").unwrap();
 
-    // Make sure flatc is installed
     let flatc_status = std::process::Command::new("flatc")
         .arg("--version")
         .status()
@@ -11,7 +10,6 @@ fn main() {
 
     assert!(flatc_status.success(), "flatc command failed");
 
-    // Compile the FlatBuffer schema
     let schema_path = schemas_dir.join("metadata_flatbuffer.fbs");
     let status = std::process::Command::new("flatc")
         .args(["--rust", "-o", &out_dir, schema_path.to_str().unwrap()])

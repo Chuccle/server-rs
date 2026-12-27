@@ -1,7 +1,3 @@
-//! The one error type every layer of the server speaks.
-//!
-//! It deliberately carries no payload.
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum AppError {
     #[error("Path traversal attempt detected")]
@@ -18,9 +14,6 @@ pub enum AppError {
     FeedUnavailable,
 }
 
-/// A name the client sent that no file could have (too long, or holding a
-/// character Windows forbids) is the client's error, and a symlink is not
-/// served; neither is the server failing.
 impl From<std::io::Error> for AppError {
     fn from(error: std::io::Error) -> Self {
         if error.raw_os_error() == Some(SYMLINK) {
@@ -36,7 +29,6 @@ impl From<std::io::Error> for AppError {
     }
 }
 
-/// What opening a symlink without following it fails with.
 #[cfg(unix)]
 const SYMLINK: i32 = libc::ELOOP;
 

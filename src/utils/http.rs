@@ -1,31 +1,13 @@
-//! Response assembly for resident files and capability-opened streams.
-//!
-//! Both kinds of file answer through one evaluation of the request's
-//! preconditions and range ([`evaluate`]), so a file answers the same status
-//! whether it is held in memory or streamed off disk; only where the bytes come
-//! from differs.
-//!
-//! Resident responses are pure: the headers were rendered when the file was
-//! loaded and the body is a slice of an already-owned buffer, so answering a
-//! request - including a ranged or conditional one - costs no syscalls and no
-//! copies. A streamed file renders the same headers from the metadata of the
-//! handle it streams, so its headers and bytes come from the same open file.
-
 use crate::utils::cache::FileNode;
 use axum::body::Body;
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 
-/// Bytes read per chunk of a streamed body. 64 KiB halved what a 1 MiB range
-/// could reach; past 256 KiB nothing repeatable was gained. See
-/// `BENCHMARKING.md`.
 const STREAM_CHUNK: usize = 256 * 1024;
 
-/// What a response says about the file it carries, rendered once.
 pub struct Representation {
     pub len: u64,
-    /// Truncated to whole seconds so it compares cleanly against an
-    /// `If-Modified-Since`, which only has second granularity.
+    /// Whole seconds, as `If-Modified-Since` has.
     pub modified: Option<std::time::SystemTime>,
     pub content_type: HeaderValue,
     pub last_modified: Option<HeaderValue>,
@@ -33,15 +15,7 @@ pub struct Representation {
 }
 
 impl Representation {
-    /// The headers for a file of `len` bytes at `path`, as its metadata
-    /// describes it.
-    ///
-    /// The entity tag is a strong validator over the two things that change
-    /// when the bytes do, spelled as tower-http's file service spelled it, so a
-    /// file kept its tag across the change and a client can check a range
-    /// against the size and time a listing gave it.
-    /// `a_file_carries_one_entity_tag_resident_or_streamed` pins it, and the
-    /// driver's `HttpParseFileVersion` parses it.
+    /// The driver's `HttpParseFileVersion` parses this entity tag.
     pub fn of(path: &std::path::Path, metadata: &std::fs::Metadata, len: u64) -> Self {
         let modified = metadata.modified().ok().map(truncate_to_seconds);
 
@@ -79,7 +53,6 @@ fn truncate_to_seconds(time: std::time::SystemTime) -> std::time::SystemTime {
         })
 }
 
-/// What a request gets, decided from the file's validators and size alone.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Answer {
     NotModified,
@@ -89,18 +62,7 @@ enum Answer {
     Partial(std::ops::RangeInclusive<u64>),
 }
 
-/// Preconditions in the order RFC 9110 section 13.2.2 evaluates them, then the
-/// range.
-///
-/// `If-Match` compares strongly and `If-None-Match` weakly; a date is
-/// consulted only when the tag header that outranks it is absent, and ignored
-/// when it does not parse. A file with no tag fails any `If-Match` and passes
-/// any `If-None-Match`; one with no time passes `If-Unmodified-Since` and
-/// fails `If-Modified-Since`.
-///
-/// A `Range` that does not parse, cannot be satisfied, or asks for more than
-/// one range is answered `416`: nothing sends a multipart range here, and
-/// refusing one is cheaper than assembling `multipart/byteranges`.
+/// In the order of RFC 9110 section 13.2.2.
 fn evaluate(representation: &Representation, headers: &HeaderMap) -> Answer {
     let etag = representation.etag.as_ref().map(HeaderValue::as_bytes);
 
@@ -149,7 +111,6 @@ fn evaluate(representation: &Representation, headers: &HeaderMap) -> Answer {
     }
 }
 
-/// A header's value, unless it is absent or empty.
 fn header_bytes<'a>(headers: &'a HeaderMap, name: &header::HeaderName) -> Option<&'a [u8]> {
     headers
         .get(name)
@@ -164,8 +125,6 @@ fn header_date(headers: &HeaderMap, name: &header::HeaderName) -> Option<std::ti
         .and_then(|value| httpdate::parse_http_date(value).ok())
 }
 
-/// Whether any entity tag in a comma-separated list satisfies `matches`.
-/// Commas inside a quoted tag do not separate.
 fn any_tag(list: &[u8], mut matches: impl FnMut(&[u8]) -> bool) -> bool {
     let mut quoted = false;
     let mut start = 0;
@@ -188,12 +147,10 @@ fn any_tag(list: &[u8], mut matches: impl FnMut(&[u8]) -> bool) -> bool {
     !tag.is_empty() && matches(tag)
 }
 
-/// A tag without its weakness marker, for weak comparison.
 fn weak(tag: &[u8]) -> &[u8] {
     tag.strip_prefix(b"W/").unwrap_or(tag)
 }
 
-/// Build the response for a file we are holding in memory.
 pub fn resident_response(node: &FileNode, method: &Method, headers: &HeaderMap) -> Response {
     let representation = &node.representation;
 
@@ -202,8 +159,6 @@ pub fn resident_response(node: &FileNode, method: &Method, headers: &HeaderMap) 
         method,
         evaluate(representation, headers),
         |range| {
-            // `validate` already proved the range sits inside the buffer; the clamp
-            // just keeps the slice infallible without an unwrap.
             let from = usize::try_from(*range.start())
                 .unwrap_or(usize::MAX)
                 .min(node.data.len());
@@ -216,14 +171,6 @@ pub fn resident_response(node: &FileNode, method: &Method, headers: &HeaderMap) 
     )
 }
 
-/// Build the response for a file streamed off the handle the router opened.
-///
-/// The headers come from that handle's metadata and the bytes from the handle
-/// itself, so replacing the path after the open changes neither.
-///
-/// # Errors
-///
-/// The handle names a directory, or cannot be read or positioned.
 pub fn streamed_response(
     mut file: std::fs::File,
     path: &std::path::Path,
@@ -257,15 +204,10 @@ pub fn streamed_response(
     Ok(respond(&representation, method, answer, |_| body))
 }
 
-/// Chunk buffers no response is using, kept so that streaming allocates none
-/// once as many exist as are in flight at the busiest.
 static IDLE_CHUNKS: std::sync::Mutex<Vec<Box<[u8]>>> = std::sync::Mutex::new(Vec::new());
 
-/// Buffers kept idle, 16 MiB of them. A burst past this frees what it added.
 const MAX_IDLE_CHUNKS: usize = 64;
 
-/// A chunk of a streamed body. Its buffer goes back to `IDLE_CHUNKS` once the
-/// connection has sent it or gone away.
 struct Chunk {
     buffer: Box<[u8]>,
     filled: usize,
@@ -281,7 +223,6 @@ impl Chunk {
         }
     }
 
-    /// Where the next of the `left` bytes still to send go.
     fn room(&mut self, left: u64) -> &mut [u8] {
         let wanted = usize::try_from(left)
             .unwrap_or(usize::MAX)
@@ -306,7 +247,6 @@ impl Drop for Chunk {
     }
 }
 
-/// The next `length` bytes of `file`, a chunk at a time.
 fn stream(file: std::fs::File, length: u64) -> Body {
     Body::from_stream(futures_util::stream::try_unfold(
         (file, length),
@@ -323,13 +263,7 @@ fn stream(file: std::fs::File, length: u64) -> Body {
     ))
 }
 
-/// Up to `STREAM_CHUNK` of the `left` bytes still to send, and never nothing:
-/// a file cut short since its headers were built cannot supply what they
-/// promised.
-///
-/// Bytes the page cache holds are copied here, which is cheaper than handing
-/// the read to another thread. Only a read that would wait for the disk takes
-/// a trip to the blocking pool.
+/// Never nothing: a file cut short must break the body off, not end it.
 async fn read_chunk(file: std::fs::File, left: u64) -> std::io::Result<(std::fs::File, Chunk)> {
     let mut chunk = Chunk::take();
 
@@ -351,9 +285,6 @@ async fn read_chunk(file: std::fs::File, left: u64) -> std::io::Result<(std::fs:
     Ok((file, chunk))
 }
 
-/// Reads at the file's own position what can be had without waiting. `None`
-/// when that is nothing, or the filesystem cannot say; the read that waits
-/// then settles which, and reports any error.
 #[cfg(target_os = "linux")]
 fn read_cached(file: &std::fs::File, room: &mut [u8]) -> Option<usize> {
     rustix::io::preadv2(
@@ -365,14 +296,11 @@ fn read_cached(file: &std::fs::File, room: &mut [u8]) -> Option<usize> {
     .ok()
 }
 
-/// Only Linux can be asked for a read that does not wait.
 #[cfg(not(target_os = "linux"))]
 const fn read_cached(_file: &std::fs::File, _room: &mut [u8]) -> Option<usize> {
     None
 }
 
-/// The response for `answer`, taking the bytes of a range from `body` when
-/// there are any to send.
 fn respond(
     representation: &Representation,
     method: &Method,
@@ -417,7 +345,6 @@ fn respond(
     response.unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
-/// Headers every response that describes this file carries.
 fn common(representation: &Representation, status: StatusCode) -> axum::http::response::Builder {
     let mut builder = Response::builder()
         .status(status)
@@ -441,8 +368,6 @@ mod tests {
     use http_body_util::BodyExt as _;
     use std::io::{Read as _, Seek as _, Write as _};
 
-    /// Leaves as many idle buffers as are kept, each holding another file's
-    /// bytes.
     fn fill_idle_chunks() {
         let chunks: Vec<Chunk> = (0..MAX_IDLE_CHUNKS)
             .map(|_| {
@@ -455,8 +380,6 @@ mod tests {
         drop(chunks);
     }
 
-    // A recycled buffer still holds what the last response sent. A body is the
-    // file's own bytes either side of every place a chunk can end.
     #[tokio::test]
     async fn a_recycled_buffer_sends_nothing_of_its_last_response() {
         let mut file = tempfile::tempfile().unwrap();
@@ -485,7 +408,6 @@ mod tests {
         }
     }
 
-    // A read can return less than there is room for.
     #[tokio::test]
     async fn a_short_read_sends_only_what_it_read() {
         fill_idle_chunks();
@@ -499,7 +421,6 @@ mod tests {
         assert_eq!(file.read(&mut [0]).unwrap(), 0);
     }
 
-    /// Every way to split `total` bytes into reads of at least one.
     #[cfg(target_os = "linux")]
     fn splits(total: usize) -> Vec<Vec<usize>> {
         if total == 0 {
@@ -516,9 +437,6 @@ mod tests {
             .collect()
     }
 
-    /// One response's chunks, read from a pipe so that each read falls as short
-    /// as `reads` has it. Every byte is its own, so a chunk that shared its
-    /// buffer with another, or sent more of it than was read, would show.
     #[cfg(target_os = "linux")]
     struct Streaming {
         reads: std::collections::VecDeque<usize>,
@@ -555,9 +473,6 @@ mod tests {
         }
     }
 
-    // Every order in which two responses of three bytes can be read and sent,
-    // however short each read falls. A chunk still being sent keeps its own
-    // bytes, whatever happens to the buffers beside it.
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn no_order_of_two_responses_changes_a_chunk_still_being_sent() {
@@ -568,7 +483,6 @@ mod tests {
                 .into_iter()
                 .map(move |second| [first.clone(), second])
         }) {
-            // Each choice of an order, with how many there were to make.
             let mut path: Vec<(usize, usize)> = Vec::new();
 
             loop {
@@ -629,7 +543,6 @@ mod tests {
         println!("{orders} orders");
     }
 
-    // A burst of responses must not leave its buffers behind for good.
     #[test]
     fn idle_buffers_are_bounded() {
         let burst: Vec<Chunk> = (0..2 * MAX_IDLE_CHUNKS).map(|_| Chunk::take()).collect();

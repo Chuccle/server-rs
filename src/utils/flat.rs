@@ -1,10 +1,3 @@
-//! `FlatBuffer` encoding.
-//!
-//! Every expensive encode happens off the request path. A directory's listing
-//! is built once, when the directory is scanned, and then handed out as a
-//! refcounted [`Bytes`] - so a cache hit costs an atomic increment instead of
-//! rebuilding the whole buffer.
-
 use crate::generated::blorg_meta_flat as fb;
 use crate::utils::cache::DirNode;
 use crate::utils::meta::RawMeta;
@@ -13,27 +6,17 @@ use std::sync::Arc;
 
 const ENTRY_CAPACITY: usize = 96;
 
-/// Table, vtable slot, offset and padding for one child in a listing.
 const LISTING_BYTES_PER_CHILD: usize = 64;
 
-/// Root table, both vectors and the file header.
 const LISTING_HEADER: usize = 128;
 
-/// One `Descendant` table, its vtable and its slot in the vector.
 const DESCENDANT_BYTES: usize = 48;
 
 thread_local! {
-    /// One builder per worker thread, reused for the life of the process.
     static ENTRY_BUILDER: std::cell::RefCell<flatbuffers::FlatBufferBuilder<'static>> =
         std::cell::RefCell::new(flatbuffers::FlatBufferBuilder::with_capacity(ENTRY_CAPACITY));
 }
 
-/// Encode a standalone `DirectoryEntryMetadata`.
-///
-/// Cheap enough - a pooled builder plus one exactly-sized output allocation -
-/// that caching the result per child would cost more memory than it saves time.
-/// The output has to be its own allocation regardless: slices of a shared blob
-/// would not be eight-byte aligned, which a `FlatBuffer` reader requires.
 pub fn entry(meta: &RawMeta, path: Option<&str>) -> Bytes {
     ENTRY_BUILDER.with_borrow_mut(|builder| {
         builder.reset();
@@ -57,11 +40,6 @@ pub fn entry(meta: &RawMeta, path: Option<&str>) -> Bytes {
     })
 }
 
-/// Encode a whole directory listing.
-///
-/// `children` is expected to be sorted by name; the two output vectors keep
-/// that order, so clients see a stable listing no matter what order the OS
-/// walked the directory in.
 pub fn listing(children: &[(Box<str>, RawMeta)]) -> Bytes {
     let mut builder = flatbuffers::FlatBufferBuilder::with_capacity(estimate(children));
 
@@ -76,12 +54,6 @@ pub fn listing(children: &[(Box<str>, RawMeta)]) -> Bytes {
     Bytes::copy_from_slice(builder.finished_data())
 }
 
-/// Encode a directory listing with the listings beneath it.
-///
-/// `descendants` holds `(parent, subdirectory, node)` in the order the
-/// schema's `Descendant` documents. Each listing is encoded again rather than
-/// copied out of its node, since a table cannot be spliced in from another
-/// buffer.
 pub fn subtree(root: &DirNode, descendants: &[(u32, u32, Arc<DirNode>)]) -> Bytes {
     let capacity = descendants
         .iter()
@@ -125,8 +97,7 @@ fn directory<'fbb, 'name>(
     let mut subdirectories = Vec::with_capacity(children.size_hint().0);
     let mut files = Vec::with_capacity(children.size_hint().0);
 
-    // A string cannot be created while a table is open, so each child is
-    // encoded as one create_string/create pair before the next begins.
+    // No string can be created while a table is open.
     for (name, meta) in children {
         let name_offset = builder.create_string(name);
         if meta.is_dir {
@@ -166,10 +137,6 @@ fn directory<'fbb, 'name>(
     )
 }
 
-/// Size the builder from the actual names rather than from `MAX_PATH`.
-///
-/// The previous estimate reserved 324 bytes per child regardless of name
-/// length, which meant a 10k-entry directory asked for a 3 MB buffer.
 fn estimate(children: &[(Box<str>, RawMeta)]) -> usize {
     children
         .iter()

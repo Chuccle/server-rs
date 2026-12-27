@@ -1,48 +1,12 @@
-//! Closed-loop HTTP load generator.
-//!
-//! This is the harness that actually answers "did throughput change". The
-//! microbenchmarks in `benches/hot_path.rs` measure the latency of a code
-//! region; throughput at saturation is a different quantity, and a change can
-//! improve one while hurting the other - typically by trading per-call work for
-//! cross-core contention.
-//!
-//! It speaks HTTP/1.1 over a socket and knows nothing about the crate, which is
-//! the point: the same binary measures any build of the server, including the
-//! one on `master`. That is what makes a genuine before/after possible.
-//!
-//! ```text
-//! # baseline
-//! git stash && cargo build --release && ./target/release/server-rs /srv/data &
-//! cargo run --release --example loadgen -- --target '/get_dir_info?path=big'
-//!
-//! # candidate
-//! git stash pop && cargo build --release && ./target/release/server-rs /srv/data &
-//! cargo run --release --example loadgen -- --target '/get_dir_info?path=big'
-//! ```
-//!
-//! Two things to watch, or the numbers are fiction:
-//!
-//! * If the generator saturates its own CPU first, you are measuring the
-//!   generator. Check with `top`; drop `--connections` or pin the two processes
-//!   to disjoint cores with `taskset`.
-//! * Closed-loop generators under-report the tail once the server is saturated,
-//!   because offered load backs off with latency. Compare medians across runs,
-//!   and treat the tail as indicative only.
-
 use std::io::ErrorKind;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
-/// Latency buckets, one microsecond each. Anything slower lands in the last
-/// bucket, which is reported so a saturated run is obvious.
 const BUCKETS: usize = 1 << 16;
 
 struct Options {
     address: String,
     target: String,
-    /// Ask for consecutive ranges of this many bytes, as a client reading a
-    /// large file does, rather than for the whole target each time.
     range: Option<u64>,
-    /// Pick each range at random within the first so many bytes instead.
     random: Option<u64>,
     connections: usize,
     duration: std::time::Duration,
@@ -120,8 +84,6 @@ fn usage() -> String {
         .to_owned()
 }
 
-/// One keep-alive connection, with a buffer that carries any bytes of the next
-/// response that arrived early.
 struct Connection {
     stream: tokio::net::TcpStream,
     buffer: Vec<u8>,
@@ -131,8 +93,6 @@ impl Connection {
     async fn open(address: &str) -> std::io::Result<Self> {
         let stream = tokio::net::TcpStream::connect(address).await?;
 
-        // Without this, small requests sit in the kernel waiting for a
-        // coalescing partner and we would be benchmarking Nagle's algorithm.
         stream.set_nodelay(true)?;
 
         Ok(Self {
@@ -141,8 +101,6 @@ impl Connection {
         })
     }
 
-    /// Send one request and consume its whole response. Returns the response
-    /// size in bytes, or `None` for a range past the end of the file.
     async fn round_trip(&mut self, request: &[u8]) -> std::io::Result<Option<usize>> {
         self.stream.write_all(request).await?;
 
@@ -175,9 +133,6 @@ impl Connection {
         Ok((!past_end).then_some(total))
     }
 
-    /// Reads straight into `self.buffer`'s own spare capacity - no
-    /// intermediate array, so nothing sized to a read chunk sits in this
-    /// future's state across the `.await`.
     async fn fill(&mut self) -> std::io::Result<()> {
         let read = self.stream.read_buf(&mut self.buffer).await?;
 
@@ -248,13 +203,7 @@ impl Samples {
         }
     }
 
-    /// Microseconds below which `fraction` of samples fall.
     fn percentile(&self, fraction: f64) -> usize {
-        // `fraction` is always in `[0, 1]`, so the product is non-negative and
-        // truncating it towards zero is exactly what a "count below this
-        // point" threshold wants. `completed` would need to exceed 2^52
-        // requests before `as f64` lost precision - many years of continuous
-        // load at any plausible rate.
         #[allow(
             clippy::cast_precision_loss,
             clippy::cast_sign_loss,
@@ -283,7 +232,6 @@ fn request_for(host: &str, target: &str, range: Option<(u64, u64)>) -> Vec<u8> {
         .into_bytes()
 }
 
-/// Xorshift: the same offsets every run, so two servers are asked the same.
 const fn next_random(state: &mut u64) -> u64 {
     *state ^= *state << 13;
     *state ^= *state >> 7;
@@ -330,7 +278,6 @@ async fn drive(
         match connection.round_trip(&request).await {
             Ok(None) => offset = 0,
             Ok(Some(bytes)) => {
-                // Warmup requests still run; they just are not counted.
                 if started >= record_from {
                     samples.record(started.elapsed(), bytes);
                 }
@@ -342,7 +289,6 @@ async fn drive(
                     eprintln!("request failed: {e}");
                 }
 
-                // Reconnect rather than spin on a dead socket.
                 match Connection::open(&address).await {
                     Ok(fresh) => connection = fresh,
                     Err(_) => break,

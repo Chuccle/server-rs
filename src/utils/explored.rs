@@ -1,7 +1,3 @@
-//! What requests, the watcher and the timer meet at, in a form that shows loom
-//! each time they do. The tests in `ordering` run the real code on these.
-
-// Each has the shape of what it stands in for.
 #![allow(
     clippy::future_not_send,
     clippy::needless_pass_by_ref_mut,
@@ -12,13 +8,10 @@
 use quick_cache::{DefaultHashBuilder, Equivalent, Options, Weighter, sync as real};
 use std::hash::{BuildHasher, Hash};
 
-/// loom has no pool of threads. The work is a step of the request that
-/// waits for it, which can do nothing else meanwhile.
 pub async fn spawn_blocking<T>(work: impl FnOnce() -> T) -> Result<T, tokio::task::JoinError> {
     Ok(work())
 }
 
-/// The parts of `tokio::sync::watch` that the feed uses.
 pub mod watch {
     use loom::sync::{RwLock, RwLockReadGuard};
     use std::sync::Arc;
@@ -53,25 +46,18 @@ pub mod watch {
             self.0.read().unwrap()
         }
 
-        /// # Panics
-        ///
-        /// Always: loom has no clock to end the wait by, so no test polls
-        /// a feed that has nothing to say.
         pub async fn wait_for(&mut self, _: impl FnMut(&T) -> bool) {
             unreachable!("a poll was held");
         }
     }
 }
 
-/// The real cache, each call to which is one step. It has locks of its own
-/// that loom does not see, so what it does inside a call is not explored.
+/// Its own locks are hidden from loom, so nothing inside a call is explored.
 pub struct Cache<K, V, W, B = DefaultHashBuilder> {
     step: loom::sync::Mutex<()>,
     cache: real::Cache<K, V, W, B>,
 }
 
-/// The right to load an entry, which passes to the next to wait for it when
-/// dropped. That is a step too.
 pub struct Vacant<'cache, K, V, W, B>
 where
     K: Hash + Eq,

@@ -1,14 +1,4 @@
 #!/usr/bin/env bash
-# Prepares a Linux machine or container for `cargo build` / `cargo test`.
-# Run it once on a fresh checkout; it is also suitable as the setup script
-# of any hosted Linux environment. Never fails: it reports what is missing.
-#
-# build.rs shells out to `flatc`, and the generated code has to match the
-# `flatbuffers` crate version - so flatc is built from the pinned
-# buildtools/flatbuffers submodule, as CI and .devcontainer/post-create.sh
-# do, and cached by that submodule's commit. Also adds the Windows Rust
-# target the package ships (x86_64-pc-windows-gnu); building it needs
-# mingw-w64 (Debian/Ubuntu: gcc-mingw-w64-x86-64).
 set -uo pipefail
 
 [[ "$(uname -s)" == "Linux" ]] || exit 0

@@ -1,10 +1,4 @@
-//! Thin entry point.
-//!
-//! Everything lives in the library target so that `benches/` can reach the hot
-//! paths directly - a binary-only crate is not reachable from there.
-
-/// The Linux binary that ships is a static musl one, whose own allocator
-/// serialises every worker. Elsewhere the platform's allocator is as fast.
+/// musl's allocator takes one lock for every thread.
 #[cfg(target_env = "musl")]
 #[global_allocator]
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;

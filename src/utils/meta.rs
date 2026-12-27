@@ -1,15 +1,5 @@
-//! The flat metadata record listings and lookups are answered from.
-
 use crate::utils::windows::time::file_time;
 
-/// One filesystem entry, reduced to the five scalars the wire schema carries.
-///
-/// `Copy` and free of pointers on purpose: directory children are held in one
-/// slice, each beside its name, so a listing walk reads metadata in order
-/// instead of chasing a pointer per entry for it.
-///
-/// Timestamps are Windows `FILETIME` ticks (100 ns since 1601) because that is
-/// what the schema declares; see [`file_time`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct RawMeta {
     pub size: u64,
@@ -20,9 +10,6 @@ pub struct RawMeta {
 }
 
 impl RawMeta {
-    /// A filesystem that does not record when an entry was created or read
-    /// answers with when it was modified, so that an entry nobody touched
-    /// reads the same every time it is asked for.
     #[inline]
     pub(crate) fn from_cap(metadata: &cap_std::fs::Metadata) -> Self {
         let modified = metadata
@@ -46,9 +33,6 @@ impl RawMeta {
 mod tests {
     use super::*;
 
-    // procfs records no creation times, so it stands in for a filesystem that
-    // does not: "now" there would give an unchanged entry a new creation time
-    // with every scan.
     #[test]
     fn an_unrecorded_creation_time_is_the_modification_time() {
         let proc =

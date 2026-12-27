@@ -1,13 +1,3 @@
-//! Requests, changes to the files, the watcher and the timer, in every order
-//! that loom finds they can come in.
-//!
-//! The real `Store`, `Feed` and `handle_fs_events` run on real files, with
-//! loom's versions of what threads meet at (see [`crate::utils::explored`]). A
-//! file is as many bytes long as it has been changed times, so every answer
-//! about it gives the version it is of.
-//!
-//! Run with `cargo test --release --features loom --lib ordering`.
-
 use crate::error::AppError;
 use crate::generated::blorg_meta_flat::{Directory, DirectoryEntryMetadata};
 use crate::utils::cache::{Config, Freshness, Served, Store, handle_fs_events};
@@ -16,26 +6,19 @@ use notify::event::{Event, EventKind, Flag, ModifyKind, RenameMode};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-/// Runs every order of what `run` starts in which no more than `preemptions`
-/// threads are stopped before they have to wait: all of them, without a limit,
-/// where that takes seconds and not hours. `LOOM_MAX_PREEMPTIONS` sets another
-/// number.
 fn explore(preemptions: Option<usize>, run: impl Fn() + Sync + Send + 'static) {
     let mut model = loom::model::Builder::new();
     model.preemption_bound = model.preemption_bound.or(preemptions);
     model.check(run);
 }
 
-/// The file before the changes to it.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Before {
-    /// The first change creates it.
     Absent,
     Uncached,
     Cached,
 }
 
-/// What a request asks for, all of which tell how long the file is.
 #[derive(Clone, Copy)]
 enum Ask {
     File,
@@ -45,9 +28,6 @@ enum Ask {
 
 const ASKS: [Ask; 3] = [Ask::File, Ask::Entry, Ask::Listing];
 
-/// What a watcher can report a change to the file as, which are the three ways
-/// to drop what it made stale: the paths an event names, everything beneath
-/// them, and everything there is.
 const REPORTS: [fn(&Path) -> Event; 3] = [
     |file| Event::new(EventKind::Modify(ModifyKind::Any)).add_path(file.to_path_buf()),
     |file| renamed(file.parent().unwrap()),
@@ -58,7 +38,6 @@ fn renamed(path: &Path) -> Event {
     Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::Any))).add_path(path.to_path_buf())
 }
 
-/// A server of `dir/file`.
 #[derive(Clone)]
 struct Server {
     store: Arc<Store>,
@@ -97,9 +76,6 @@ impl Server {
         self.store.base().join("dir/file")
     }
 
-    /// The version `asked` for is answered with, and whether that is vouched
-    /// for. Not found is version 0, and held to what a vouched answer is:
-    /// nothing in it says it may be stale.
     fn ask(&self, asked: Ask) -> (u64, Freshness) {
         let answer = block_on(async {
             Ok(match asked {
@@ -135,12 +111,10 @@ impl Server {
         })
     }
 
-    /// The newest generation published.
     fn published(&self) -> u64 {
         block_on(self.store.feed().poll(0, 0)).map_or(0, |batch| batch.generation)
     }
 
-    /// The file is now of `version`. It changes in one step.
     fn change(&self, version: usize) {
         let next = self.temporary.path().join("next");
         std::fs::write(&next, vec![b'x'; version]).unwrap();
@@ -149,9 +123,6 @@ impl Server {
     }
 }
 
-/// Runs every order of some requests about the file and some changes to it,
-/// each of which the watcher reports as `report` has it. The generation that
-/// reports a change is the version it made.
 fn every_order_of(report: fn(&Path) -> Event, before: Before, asks: &'static [Ask], changes: u64) {
     explore((asks.len() > 1 || changes > 1).then_some(3), move || {
         let server = Server::new(before, true);
@@ -193,8 +164,6 @@ fn every_order_of(report: fn(&Path) -> Event, before: Before, asks: &'static [As
     });
 }
 
-// An answer vouched for after the change that made it stale was published is
-// one a client keeps for good.
 #[test]
 fn no_order_of_a_request_and_a_change_vouches_for_a_stale_answer() {
     for report in REPORTS {
@@ -206,7 +175,6 @@ fn no_order_of_a_request_and_a_change_vouches_for_a_stale_answer() {
     }
 }
 
-// A second change can overtake the load that the first one caused.
 #[test]
 fn no_order_of_a_request_and_two_changes_vouches_for_a_stale_answer() {
     for report in REPORTS {
@@ -216,8 +184,6 @@ fn no_order_of_a_request_and_two_changes_vouches_for_a_stale_answer() {
     }
 }
 
-// Requests that miss together share one load, which may have begun before the
-// change that the later of them comes after.
 #[test]
 fn no_order_of_two_requests_and_a_change_vouches_for_a_stale_answer() {
     for report in REPORTS {
@@ -295,10 +261,6 @@ fn no_order_of_a_request_and_a_name_that_takes_over_vouches_for_the_wrong_one() 
     }
 }
 
-/// Runs every order of a request and the watcher starting or failing, with a
-/// change just before that nothing reports. A client the feed answers must be
-/// given `generation`: later is after it failed, and earlier is before it
-/// dropped what it did not see change.
 fn every_order_of_a_request_and(watcher: fn(&Store), live: bool, generation: u64) {
     for ask in ASKS {
         explore(None, move || {
@@ -334,15 +296,12 @@ fn every_order_of_a_request_and(watcher: fn(&Store), live: bool, generation: u64
     }
 }
 
-// Either overtakes a load as a change does, or what the load read before stays
-// cached with nothing left to drop it.
 #[test]
 fn no_order_of_a_request_and_the_watcher_starting_or_failing_keeps_a_stale_answer() {
     every_order_of_a_request_and(Store::go_live, false, 1);
     every_order_of_a_request_and(Store::fail, true, 0);
 }
 
-/// A client that follows the feed, and keeps what is vouched for.
 #[derive(Default)]
 struct Client {
     kept: Option<u64>,
@@ -350,7 +309,6 @@ struct Client {
 }
 
 impl Client {
-    /// Asks what it missed, if anything, which a poll then has at once.
     fn catch_up(&mut self, server: &Server) {
         if server.published() == self.applied {
             return;
@@ -371,9 +329,6 @@ impl Client {
     }
 }
 
-/// Runs every order of a client, a change to the file it asks for, and
-/// everything being dropped: by the change's own thread if the watcher does not
-/// report it, and otherwise at any point of its batch.
 fn every_order_of_an_expiry_and_a_change(
     reported: Option<fn(&Path) -> Event>,
     before: Before,
@@ -430,7 +385,6 @@ fn no_order_of_an_unreported_change_and_an_expiry_leaves_a_client_with_a_stale_a
 
 #[test]
 fn no_order_of_an_expiry_and_a_batch_leaves_a_client_with_a_stale_answer() {
-    // Dropping everything outside the feed's lock takes five to go wrong.
     for (report, preemptions) in REPORTS.into_iter().zip([5, 3, 3]) {
         every_order_of_an_expiry_and_a_change(Some(report), Before::Uncached, preemptions);
     }

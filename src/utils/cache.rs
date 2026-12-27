@@ -1,46 +1,3 @@
-//! The server's cache tier.
-//!
-//! # Shape
-//!
-//! Two caches, each keyed by path below the served root, as a request spells
-//! it:
-//!
-//! * `dirs` - a directory to a scanned [`DirNode`], holding the listing already
-//!   encoded as `FlatBuffers`.
-//! * `contents` - a file to its bytes, for files small enough to hold resident.
-//!
-//! An entry is only ever kept under the path it was read from. On Windows a
-//! request can spell that in another case; it finds none, so it asks how the
-//! disk spells its path each time and then uses that entry.
-//!
-//! Links are not served, of any kind; see [`path::Root`].
-//!
-//! There is deliberately no per-entry metadata cache. A directory's listing
-//! already contains every child's metadata, so single-entry lookups read out of
-//! the parent's node instead of storing the same facts under a second key.
-//!
-//! # Cost of a warm request
-//!
-//! One hash lookup and a refcount bump. No syscalls, no blocking-pool hop, no
-//! re-serialisation, no allocation proportional to directory size.
-//!
-//! # Staleness
-//!
-//! Failures are never cached, so a rejected path is looked at from scratch
-//! every time. The filesystem watcher drops whatever sits at or under anything
-//! created, removed or renamed, and everything goes once a minute whether or
-//! not it says so, which is why no entry has an expiry of its own.
-//!
-//! # Coherence with the change feed
-//!
-//! Clients that follow [`crate::utils::feed`] keep answers until it says they
-//! changed, so a stale answer handed out after the feed has published the
-//! change that made it stale is kept for good. An entry is therefore cached
-//! only if no generation began while it loaded - see [`Feed::admit`] - and
-//! whatever is in the cache is current. A load that was overtaken is served with
-//! `Cache-Control: no-store`, as is any answer for a path that the disk spells
-//! in another way, which is how the watcher reports it.
-
 use crate::error::AppError;
 #[cfg(all(test, feature = "loom"))]
 use crate::utils::explored::{self as sync, spawn_blocking};
@@ -58,25 +15,13 @@ use std::sync::Arc;
 #[cfg(not(all(test, feature = "loom")))]
 use tokio::task::spawn_blocking;
 
-/// Cache sizing.
-///
-/// Budgets are in bytes rather than entry counts: a listing for a 50k-file
-/// directory and one for an empty directory are not the same thing to hold, and
-/// an entry-count bound lets the former blow up the heap.
 #[derive(Debug, Clone, Copy)]
 pub struct Config {
-    /// Budget for directory listings.
     pub metadata_bytes: u64,
-    /// Budget for resident file contents.
     pub content_bytes: u64,
-    /// Files above this size are streamed from disk instead of held resident.
     pub max_resident_file_bytes: u64,
-    /// How long a change-feed poll with nothing new to report is held before
-    /// it is answered with an empty batch. Below the driver's 30 s receive
-    /// timeout, with room for the round trip.
+    /// Below the driver's 30 s receive timeout.
     pub feed_hold: std::time::Duration,
-    /// How many changed paths the feed keeps for clients that are behind. A
-    /// client further behind than this is told to reset.
     pub feed_retained: usize,
 }
 
@@ -92,8 +37,6 @@ impl Default for Config {
     }
 }
 
-/// A scanned directory: its listing as it is sent, and its children by name
-/// for looking one up.
 pub struct DirNode {
     listing: Bytes,
     own: RawMeta,
@@ -102,33 +45,18 @@ pub struct DirNode {
     weight: usize,
 }
 
-/// Below this many entries, thread-spawn overhead costs more than the
-/// syscalls it would save. Chosen from measurement, not a guess: see
-/// `dir_node/scan` in `benches/hot_path.rs` and the note in `BENCHMARKING.md`.
 #[cfg(not(windows))]
 const PARALLEL_STAT_THRESHOLD: usize = 512;
 
-/// Entries per worker below which another worker isn't worth starting.
 #[cfg(not(windows))]
 const MIN_CHUNK: usize = 128;
 
-/// `DirEntry::metadata` is one `statx` each, and for a large directory that
-/// dominates a cold scan - independent syscalls on unrelated files, run one at
-/// a time on a single blocking-pool thread. Fanning them out over
-/// `std::thread::scope` lets the kernel service them concurrently instead.
-///
-/// Plain threads rather than a `rayon`/tokio dependency: this runs once per
-/// cache miss, already inside `spawn_blocking`, and needs nothing beyond
-/// "run N closures, join them" - not a dependency's work-stealing scheduler.
 #[cfg(not(windows))]
 fn stat_children(entries: &[cap_std::fs::DirEntry]) -> Vec<(Box<str>, RawMeta)> {
     fn stat_one(entry: &cap_std::fs::DirEntry) -> Option<(Box<str>, RawMeta)> {
-        // The schema carries UTF-8 names, and a non-UTF-8 name could not be
-        // addressed through a query string either.
         let name = entry.file_name().into_string().ok()?;
         let metadata = entry.metadata().ok()?;
 
-        // Not served, so not listed.
         if path::is_link(&metadata) {
             return None;
         }
@@ -136,11 +64,7 @@ fn stat_children(entries: &[cap_std::fs::DirEntry]) -> Vec<(Box<str>, RawMeta)> 
         Some((name.into_boxed_str(), RawMeta::from_cap(&metadata)))
     }
 
-    // Below the threshold, stay on a single pass with no further syscalls:
-    // `available_parallelism` is `sched_getaffinity` under the hood, and
-    // under this environment's virtualization that alone was measured to
-    // cost more than scanning a small directory outright (see
-    // `dir_node/scan` before/after in `BENCHMARKING.md`).
+    // `available_parallelism` is a syscall, and costs more than a small scan.
     if entries.len() < PARALLEL_STAT_THRESHOLD {
         return entries.iter().filter_map(stat_one).collect();
     }
@@ -160,9 +84,6 @@ fn stat_children(entries: &[cap_std::fs::DirEntry]) -> Vec<(Box<str>, RawMeta)> 
             .map(|chunk| scope.spawn(move || chunk.iter().filter_map(stat_one).collect::<Vec<_>>()))
             .collect::<Vec<_>>()
             .into_iter()
-            // A worker can only fail by panicking, which already unwinds the
-            // process in a `spawn_blocking` context - nothing here downgrades
-            // that into a silently dropped directory chunk.
             .flat_map(|worker| {
                 worker
                     .join()
@@ -172,7 +93,6 @@ fn stat_children(entries: &[cap_std::fs::DirEntry]) -> Vec<(Box<str>, RawMeta)> 
     })
 }
 
-/// Each child of an opened directory with a UTF-8 name, and its metadata.
 #[cfg(not(windows))]
 fn list_children(directory: &cap_std::fs::Dir) -> std::io::Result<Vec<(Box<str>, RawMeta)>> {
     let entries: Vec<cap_std::fs::DirEntry> = directory
@@ -183,27 +103,13 @@ fn list_children(directory: &cap_std::fs::Dir) -> std::io::Result<Vec<(Box<str>,
     Ok(stat_children(&entries))
 }
 
-/// cap-std lists a directory on Windows by a pathname rebuilt from its handle,
-/// so this enumerates the handle itself.
+/// Through the handle: cap-std would list a pathname rebuilt from it.
 #[cfg(windows)]
 fn list_children(directory: &cap_std::fs::Dir) -> std::io::Result<Vec<(Box<str>, RawMeta)>> {
     crate::utils::windows::directory::children(directory)
 }
 
 impl DirNode {
-    /// Read an opened directory and encode everything the hot path will ever
-    /// need. Taking the directory opened, rather than a path, leaves where it
-    /// may be opened from to the caller: the store opens beneath its export
-    /// root. Links are left out, but for a hard link on Windows, whose listings
-    /// do not tell one from any other file.
-    ///
-    /// Blocking: one `metadata` call plus one walk of the entries. The sort and
-    /// the listing encode happen here so that no request ever pays for them.
-    ///
-    /// # Errors
-    ///
-    /// [`AppError::NotFound`] if `directory` is not a directory, plus the usual
-    /// I/O mappings if it cannot be read.
     pub fn scan(directory: &cap_std::fs::Dir) -> Result<Self, AppError> {
         let own_metadata = directory.dir_metadata()?;
 
@@ -230,7 +136,6 @@ impl DirNode {
         Ok(Self::of(RawMeta::from_cap(&own_metadata), children))
     }
 
-    /// `children` in name order.
     fn of(own: RawMeta, children: Vec<(Box<str>, RawMeta)>) -> Self {
         let listing = flat::listing(&children);
 
@@ -248,31 +153,25 @@ impl DirNode {
         }
     }
 
-    /// The pre-encoded listing. Cloning a [`Bytes`] is a refcount bump.
     #[inline]
     pub fn listing(&self) -> Bytes {
         self.listing.clone()
     }
 
-    /// This directory's own metadata.
     #[inline]
     pub const fn own(&self) -> RawMeta {
         self.own
     }
 
-    /// How many entries the listing holds.
     #[inline]
     pub const fn entries(&self) -> usize {
         self.children.len()
     }
 
-    /// Every child in name order, the order the listing holds them in.
     pub fn children(&self) -> impl Iterator<Item = (&str, RawMeta)> {
         self.children.iter().map(|(name, meta)| (&**name, *meta))
     }
 
-    /// The subdirectories in the order of the listing's `subdirectories`, so
-    /// the position of each is its index there.
     pub fn subdirectories(&self) -> impl Iterator<Item = &str> {
         self.children()
             .filter(|(_, meta)| meta.is_dir)
@@ -291,17 +190,13 @@ impl DirNode {
     }
 }
 
-/// A file held resident in memory, with its response headers pre-rendered so
-/// that serving it is a handful of `HeaderValue` refcount bumps.
 pub struct FileNode {
     pub data: Bytes,
     pub representation: crate::utils::http::Representation,
 }
 
-/// Why a load has nothing to keep under the path it was for.
 enum Miss {
     Failed(AppError),
-    /// The disk spells the path like this. Only on Windows is it not the same.
     Elsewhere(PathBuf),
 }
 
@@ -311,12 +206,9 @@ impl<E: Into<AppError>> From<E> for Miss {
     }
 }
 
-/// What a client may do with an answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Freshness {
-    /// Keep it until the change feed says otherwise.
     Vouched,
-    /// Use it once; the feed cannot vouch for it.
     Unvouched,
 }
 
@@ -341,28 +233,19 @@ impl Freshness {
     }
 }
 
-/// What the file endpoint should do with a resolved path.
 #[derive(Clone)]
 pub enum Content {
-    /// Small enough to answer entirely from memory.
     Resident(Arc<FileNode>),
-    /// Too large to hold resident; stream it off disk. Cached as a decision so
-    /// the size check is not repeated on every request.
     Streamed,
 }
 
-/// What the file endpoint serves.
 pub enum Served {
     Resident(Arc<FileNode>),
-    /// The file opened beneath the export root, to stream from.
-    /// With its path below the root.
     Streamed(std::fs::File, PathBuf),
 }
 
-/// Keyed by path below the root.
 type Cache<V> = sync::Cache<PathBuf, V, Weight, RandomState>;
 
-/// What an entry counts for against its cache's budget.
 trait Weigh {
     fn bytes(&self) -> usize;
 }
@@ -386,8 +269,6 @@ impl Weigh for Content {
 struct Weight;
 
 impl Weight {
-    /// Rough cost of an entry beside its path and its bytes, so that an empty
-    /// file is not free to hold.
     const FIXED: usize = 400;
 }
 
@@ -397,8 +278,6 @@ impl<V: Weigh> quick_cache::Weighter<PathBuf, V> for Weight {
     }
 }
 
-/// A cache of at most `bytes`, split evenly over `shards`, each with a lock of
-/// its own. An entry larger than its shard's part is not kept.
 fn cache<V: Clone + Weigh>(bytes: u64, shards: usize) -> std::io::Result<Cache<V>> {
     let options = quick_cache::OptionsBuilder::new()
         .estimated_items_capacity(4096)
@@ -423,26 +302,18 @@ pub struct Store {
     contents: Cache<Content>,
     feed: Feed,
     subtree_lookups: tokio::sync::Semaphore,
-    /// How many loads from now one is overtaken, which no test can time.
     #[cfg(test)]
     overtake: std::sync::Mutex<usize>,
 }
 
-/// Few, because a listing has to fit in one shard: about 400,000 entries do.
+/// Few: a listing has to fit in one shard.
 const DIRECTORY_SHARDS: usize = 4;
 
 const CONTENT_SHARDS: usize = 16;
 
-/// Sibling directories a subtree answer looks up at once, and the most lookups
-/// all subtree answers have in flight together. Each lookup is a blocking-pool
-/// task or two, so this bounds how much of the pool they can hold.
 const SUBTREE_BATCH: usize = 32;
 
 impl Store {
-    /// # Errors
-    ///
-    /// Propagates the I/O error if `base` cannot be canonicalised, which is how
-    /// the watcher names what is beneath it.
     pub fn new(base: &Path, config: Config) -> std::io::Result<Self> {
         let base = std::fs::canonicalize(base)?;
         let root = Arc::new(path::Root::new(&base)?);
@@ -470,12 +341,6 @@ impl Store {
         &self.feed
     }
 
-    /// `path`'s entry in `cache`, from `loader` when it is not there, with
-    /// whatever else that gave the request that ran it. Requests that miss
-    /// together wait for one load. What a generation overtook, and a failure,
-    /// are not kept, and answer only the request that ran the load: each one
-    /// waiting then loads in its turn, so none is answered with what was read
-    /// before it asked.
     async fn load<V: Clone + Weigh + Send + Sync, X: Send, E>(
         &self,
         cache: &Cache<V>,
@@ -492,19 +357,12 @@ impl Store {
         #[cfg(test)]
         self.overtake_if_due();
         let admitted = self.feed.admit(generation, || {
-            // Fails if everything was dropped since, which then has not made
-            // the entry stale: it is only not kept.
             let _ = vacant.insert(entry.clone());
         });
 
         Ok((entry, Some(rest), Freshness::of(admitted)))
     }
 
-    /// The entry in `cache` for what `key` names, from `read` when it is not
-    /// there, and the path it is kept under.
-    ///
-    /// Whether that path is the key's own is found out in the load that reads
-    /// it, so no change to it can come between the two.
     async fn named<'key, V, X>(
         &self,
         cache: &Cache<V>,
@@ -523,8 +381,6 @@ impl Store {
 
         let mut path = Cow::Borrowed(key);
 
-        // A second turn is for another spelling, and more only for a tree that
-        // changes between them.
         loop {
             let loader = async {
                 let (root, path, read) = (Arc::clone(&self.root), path.to_path_buf(), read.clone());
@@ -552,7 +408,6 @@ impl Store {
         }
     }
 
-    /// A directory as it was scanned.
     async fn directory(&self, key: &str) -> Result<(Arc<DirNode>, Freshness), AppError> {
         let (_, node, _, freshness) = self
             .named(&self.dirs, key, |root, path| {
@@ -563,21 +418,12 @@ impl Store {
         Ok((node, freshness))
     }
 
-    /// The paths a client knows these by, spelled as a request would spell them.
-    ///
-    /// `None` if any cannot be (outside the root, or not UTF-8), in which case
-    /// the batch can only be published as a reset.
     fn feed_keys<'a>(&self, paths: impl Iterator<Item = &'a PathBuf>) -> Option<Vec<Box<str>>> {
         paths
             .map(|path| path::key_of(&self.base, path).map(String::into_boxed_str))
             .collect()
     }
 
-    /// Serialised listing for a directory.
-    ///
-    /// # Errors
-    ///
-    /// Traversal, missing path, or an unreadable directory.
     pub async fn directory_listing(&self, raw: &str) -> Result<(Bytes, Freshness), AppError> {
         let key = path::normalize(raw)?;
         let (node, freshness) = self.directory(&key).await?;
@@ -585,28 +431,6 @@ impl Store {
         Ok((node.listing(), freshness))
     }
 
-    /// Serialised listing for a directory, carrying the listings beneath it
-    /// breadth first for as long as their entries fit in `budget`. The root
-    /// costs its entries and each listing beneath it its entries plus one, so
-    /// empty directories are not free.
-    ///
-    /// A subdirectory that cannot be resolved or listed is left out rather
-    /// than failing the whole answer; asking for it alone reports why. So is
-    /// one the feed cannot vouch for, along with everything beneath it, so
-    /// that the rest of the answer can still be kept. The walk stops at the
-    /// first listing that does not fit, so what is included is always every
-    /// directory nearer the root than what is not.
-    ///
-    /// The directories at each depth are looked up `SUBTREE_BATCH` at a time,
-    /// so a cold subtree costs a few disk round trips per depth rather than
-    /// one per directory, and no batch is larger than what is left of the
-    /// budget could take. Subtree answers between them have at most
-    /// `SUBTREE_BATCH` lookups in flight.
-    ///
-    /// # Errors
-    ///
-    /// Traversal, missing path, or an unreadable directory, for the directory
-    /// asked for itself.
     pub async fn directory_subtree(
         &self,
         raw: &str,
@@ -619,8 +443,6 @@ impl Store {
         let mut descendants = Vec::new();
         let mut depth = 0..levels.len();
 
-        // One depth at a time: every directory at it is listed already, and
-        // their children make up the next.
         'walk: while !depth.is_empty() {
             let mut children = Vec::new();
 
@@ -631,9 +453,6 @@ impl Store {
                     let mut child_key = dir_key.clone();
                     path::push(&mut child_key, name);
 
-                    // A name a request could not spell (a separator inside it
-                    // on unix, a ':' on Windows) has no key of its own to list
-                    // it by.
                     if path::normalize(&child_key).ok().as_deref() == Some(child_key.as_str()) {
                         let subdirectory =
                             u32::try_from(subdirectory).map_err(|_| AppError::Internal)?;
@@ -647,8 +466,6 @@ impl Store {
             let mut pending = children.as_slice();
 
             while !pending.is_empty() {
-                // Each listing costs at least one, so no more than `remaining`
-                // of them can fit.
                 if remaining == 0 {
                     break 'walk;
                 }
@@ -684,8 +501,6 @@ impl Store {
         Ok((flat::subtree(&levels[0].1, &descendants), freshness))
     }
 
-    /// One subdirectory's node for a subtree answer, or `None` if it cannot be
-    /// listed, or the feed cannot vouch for it.
     async fn subtree_child(&self, key: &str) -> Option<Arc<DirNode>> {
         let _permit = self.subtree_lookups.acquire().await.ok()?;
         let (node, freshness) = self.directory(key).await.ok()?;
@@ -693,16 +508,9 @@ impl Store {
         (freshness == Freshness::Vouched).then_some(node)
     }
 
-    /// Serialised metadata for a single entry, found in any case.
-    ///
-    /// # Errors
-    ///
-    /// Traversal, missing path, or permission denied.
     pub async fn entry_metadata(&self, raw: &str) -> Result<(Bytes, Freshness), AppError> {
         let key = path::normalize(raw)?;
 
-        // The served root has no parent inside the tree, so it answers for
-        // itself out of its own node.
         if key.is_empty() {
             let (node, freshness) = self.directory(&key).await?;
             return Ok((flat::entry(&node.own(), None), freshness));
@@ -757,14 +565,6 @@ impl Store {
         ))
     }
 
-    /// Resolve a file request and decide how to serve it.
-    ///
-    /// A streamed file is opened once per request: by the load that found it
-    /// too large to hold when this request ran that load, and here otherwise.
-    ///
-    /// # Errors
-    ///
-    /// Traversal, missing path, or permission denied.
     pub async fn file_content(&self, raw: &str) -> Result<(Served, Freshness), AppError> {
         let key = path::normalize(raw)?;
         let limit = self.config.max_resident_file_bytes;
@@ -780,7 +580,6 @@ impl Store {
             (Content::Streamed, None) => {
                 let path = path.into_owned();
 
-                // Only an open that might wait takes a trip to the blocking pool.
                 if let Some(file) = self.root.open_now(&path) {
                     Served::Streamed(file, path)
                 } else {
@@ -796,33 +595,23 @@ impl Store {
         Ok((served, freshness))
     }
 
-    /// The watch is in place, so the feed can start vouching. Whatever was
-    /// loaded before it was may already be stale with no event to say so, so
-    /// it is dropped first, and every client starts over from there.
+    /// Dropped first: no event reports a change made before the watch.
     pub fn go_live(&self) {
         self.reset(self.feed.begin());
         self.feed.go_live();
     }
 
-    /// Drops everything, and has every client do the same. It can come in the
-    /// middle of a batch.
-    ///
-    /// Blocking: freeing what a full cache holds takes tens of milliseconds, so
-    /// most of it goes before the feed is locked. The rest goes under that
-    /// lock: a batch that has begun may still have to drop what came since, and
-    /// a client told to start over is not told of that batch.
+    /// Most is freed before the feed is locked: a full cache takes tens of
+    /// milliseconds.
     pub fn expire(&self) {
         self.drop_everything();
         self.feed.expire(|| self.drop_everything());
     }
 
-    /// The watcher failed, so nothing will say what goes stale from here on.
     pub fn fail(&self) {
         self.reset(self.feed.fail());
     }
 
-    /// Drop everything, under a generation already begun, and have every client
-    /// do the same.
     fn reset(&self, generation: u64) {
         self.drop_everything();
         self.feed.publish_reset(generation);
@@ -833,17 +622,10 @@ impl Store {
         self.contents.clear();
     }
 
-    /// The path below the root that an entry for `path` is kept under. The
-    /// watcher reports nothing outside it but the root's own parent, which
-    /// nothing is kept under.
     fn below<'path>(&self, path: &'path Path) -> &'path Path {
         path.strip_prefix(&self.base).unwrap_or(path)
     }
 
-    /// A file's bytes changed but its position in the tree did not: drop its
-    /// contents and the parent listing that quotes its size and timestamps.
-    /// A directory's node holds its own too, which is where the served root's
-    /// are answered from.
     pub fn invalidate_content(&self, path: &Path) {
         let path = self.below(path);
         self.contents.remove(path);
@@ -854,22 +636,16 @@ impl Store {
         }
     }
 
-    /// The tree itself moved. Renames and directory removals relocate whole
-    /// subtrees, so anything at or beneath one of `roots` has to go.
     pub fn invalidate_subtree(&self, roots: &[PathBuf]) {
         let roots: HashSet<&Path> = roots.iter().map(|root| self.below(root)).collect();
 
         for root in &roots {
-            // The parent's times changed with its entries, and its own parent
-            // lists those times.
+            // The parent's times changed too, and its own parent lists them.
             for listing in root.ancestors().skip(1).take(2) {
                 self.dirs.remove(listing);
             }
         }
 
-        // By ancestor rather than by root, so that a batch of many roots (a
-        // checkout, an unpacked archive) costs each entry its own depth and
-        // not the size of the batch.
         let stayed = |path: &Path| !path.ancestors().any(|ancestor| roots.contains(ancestor));
 
         self.dirs.retain(|path, _| stayed(path));
@@ -877,16 +653,8 @@ impl Store {
     }
 }
 
-/// Probes and targeted invalidation the server itself never needs, but that
-/// tests use to assert on cache state directly.
 #[cfg(test)]
 impl Store {
-    /// Have a generation begin while the `nth` load from now runs, counting
-    /// from one.
-    ///
-    /// # Panics
-    ///
-    /// If another test thread panicked in here.
     pub fn overtake_load(&self, nth: usize) {
         *self.overtake.lock().unwrap() = nth;
     }
@@ -901,8 +669,6 @@ impl Store {
         *overtake = overtake.saturating_sub(1);
     }
 
-    /// Runs `change`, to the files, as one step that nothing else that touches
-    /// the disk comes between.
     #[cfg(feature = "loom")]
     pub fn touch_disk(&self, change: impl FnOnce()) {
         self.root
@@ -911,17 +677,14 @@ impl Store {
         change();
     }
 
-    /// Forget one directory's listing.
     pub fn invalidate_directory(&self, path: &Path) {
         self.dirs.remove(self.below(path));
     }
 
-    /// Whether a directory listing is currently resident.
     pub fn has_directory(&self, path: &Path) -> bool {
         self.dirs.contains_key(self.below(path))
     }
 
-    /// Whether a file's contents are currently resident.
     pub fn has_content(&self, path: &Path) -> bool {
         self.contents.contains_key(self.below(path))
     }
@@ -931,11 +694,7 @@ fn respelled<'path>(path: &'path str, asked: &str) -> Option<&'path str> {
     (path != asked).then_some(path)
 }
 
-/// Open once, then decide from the handle's own metadata whether to hold the
-/// file resident. Reading metadata off the open handle rather than the path
-/// saves a syscall and closes the window where the path could change underneath
-/// us. A file too large to hold comes back with its handle, which the request
-/// that loaded it streams.
+/// Metadata from the handle: the path could change between the two.
 fn load_content(
     root: &path::Root,
     path: &Path,
@@ -959,8 +718,7 @@ fn load_content(
         .take(limit.saturating_add(1))
         .read_to_end(&mut data)?;
 
-    // Trust what was actually read over what the metadata claimed. A file
-    // that grew past the limit since is streamed, from the handle.
+    // What was read, not what the metadata said: the file may have grown.
     let len = u64::try_from(data.len()).unwrap_or(u64::MAX);
 
     if len > limit {
@@ -976,17 +734,6 @@ fn load_content(
     ))
 }
 
-/// Translate a batch of filesystem events into cache invalidations,
-/// and publish the batch to the change feed as one generation.
-///
-/// Events are split by what they actually invalidate. Content changes are the
-/// common case and stay O(1); only structural changes - which can move whole
-/// subtrees - pay for a predicate sweep.
-///
-/// The generation begins before the first invalidation and is published after
-/// the last, which is the order [`Feed::admit`] depends on: a load that began
-/// before the batch is seen to have been overtaken, and a client that sees the
-/// batch can trust anything it reads afterwards to reflect it.
 pub async fn handle_fs_events(events: impl IntoIterator<Item = &notify::Event>, store: &Store) {
     use notify::EventKind;
     use notify::event::ModifyKind;
@@ -1004,16 +751,13 @@ pub async fn handle_fs_events(events: impl IntoIterator<Item = &notify::Event>, 
         }
 
         match event.kind {
-            // Creates, removes and renames all change what a path *means*, and
-            // a rename event carries both the old and the new path.
             EventKind::Create(_)
             | EventKind::Remove(_)
             | EventKind::Modify(ModifyKind::Name(_)) => {
                 structural.extend(event.paths.iter().cloned());
             }
 
-            // Every other modification, including the `Any` that Windows
-            // reports for an in-place write, leaves the tree as it was.
+            // Windows reports an in-place write as `Any`.
             EventKind::Modify(_) => {
                 content_changes.extend(event.paths.iter().cloned());
             }
@@ -1047,9 +791,7 @@ pub async fn handle_fs_events(events: impl IntoIterator<Item = &notify::Event>, 
         return;
     };
 
-    // Whether a structural path was created or removed is decided by whether
-    // it exists now, after the batch: a rename reports both of its paths, and
-    // only this tells the old one from the new.
+    // By what exists now: a rename reports both of its paths.
     let root = Arc::clone(&store.root);
     let structure = spawn_blocking(move || {
         structure
@@ -1081,7 +823,6 @@ mod tests {
     use super::*;
     use std::sync::atomic::Ordering;
 
-    /// Every endpoint's answer about what is in `dir`, or the root itself.
     async fn ask(store: &Store, endpoint: usize) -> Freshness {
         match endpoint {
             0 => store.directory_listing("dir").await.unwrap().1,
@@ -1194,8 +935,6 @@ mod tests {
         }
     }
 
-    // What a load that was overtaken read is not kept, and what one that was
-    // not is: asking again does not go back to the disk.
     #[tokio::test]
     async fn an_answer_is_vouched_for_and_kept_unless_its_load_was_overtaken() {
         let root = tempfile::tempdir().unwrap();
@@ -1216,8 +955,6 @@ mod tests {
         }
     }
 
-    // The load that finds a file too large to hold has it open already, so a
-    // cold request streams that handle rather than walking the path again.
     #[tokio::test]
     async fn a_streamed_file_is_opened_once_per_request() {
         let root = tempfile::tempdir().unwrap();
@@ -1233,13 +970,10 @@ mod tests {
             let (served, _) = store.file_content("dir/file").await.unwrap();
             assert!(matches!(served, Served::Streamed(..)));
             assert!(store.has_content(&store.base().join("dir/file")));
-            // Only Windows asks how the path is spelled, and only the first time.
             assert_eq!(walks(), usize::from(cfg!(windows)) + request);
         }
     }
 
-    // The second request comes outside a runtime, where a trip to the blocking
-    // pool panics.
     #[cfg(target_os = "linux")]
     #[test]
     fn a_cached_file_is_opened_without_the_blocking_pool() {
@@ -1258,9 +992,6 @@ mod tests {
         assert!(matches!(served, Served::Streamed(..)));
     }
 
-    // The sweep matches an entry by its ancestors, so it has to find a root at
-    // any height above it, and must not take a sibling whose name only begins
-    // with a root's.
     #[tokio::test]
     async fn a_structural_change_drops_what_is_beneath_it_and_nothing_beside_it() {
         let temp = tempfile::tempdir().expect("tempdir");
@@ -1299,8 +1030,6 @@ mod tests {
         }
     }
 
-    // A file reads past the size its metadata gave, as one that grows between
-    // the two does. procfs reports its files as empty.
     #[cfg(target_os = "linux")]
     #[test]
     fn a_resident_load_stops_at_the_limit() {
@@ -1319,8 +1048,6 @@ mod tests {
         }
     }
 
-    // The entry appeared after its parent was cached. A successful direct
-    // stat must encode current metadata without treating an old listing as authoritative.
     #[tokio::test]
     async fn direct_metadata_fallback_finds_an_entry_missing_from_cached_parent() {
         let root = tempfile::tempdir().unwrap();
@@ -1340,8 +1067,6 @@ mod tests {
         assert!(!entry.directory());
     }
 
-    // `dir.` and `dir` are two directories. Listing by a pathname rebuilt
-    // from the handle normalised the trailing dot away and listed `dir`.
     #[cfg(windows)]
     #[tokio::test]
     async fn a_listing_is_of_the_directory_opened_when_its_name_ends_in_a_dot() {
@@ -1357,9 +1082,6 @@ mod tests {
         assert!(node.child("plain").is_none());
     }
 
-    // A root on a share canonicalises to `\\?\UNC\...`, which the pathname
-    // round trip turned into a relative path. Skipped where the machine has
-    // no administrative share to reach its own disk through.
     #[cfg(windows)]
     #[tokio::test]
     async fn a_root_on_a_unc_share_lists() {
@@ -1388,8 +1110,6 @@ mod tests {
         )?)
     }
 
-    /// Build a directory and scan it, so the index under test is the one the
-    /// server would actually hold.
     fn scanned(names: &[&str], dirs: &[&str]) -> (tempfile::TempDir, DirNode) {
         let temp = tempfile::tempdir().expect("tempdir");
 
@@ -1412,7 +1132,6 @@ mod tests {
         for name in files {
             let (_, meta) = node.child(name).unwrap_or_else(|| panic!("missing {name}"));
             assert!(!meta.is_dir, "{name} should be a file");
-            // Each file was written with its own name as contents.
             let expected = u64::try_from(name.len()).expect("length fits");
             assert_eq!(meta.size, expected, "wrong size for {name}");
         }
@@ -1425,8 +1144,6 @@ mod tests {
 
     #[test]
     fn absent_names_miss_rather_than_returning_a_neighbour() {
-        // The search ends beside the names nearest the one asked for, and a
-        // miss must not return one of them.
         let (_temp, node) = scanned(&["a.txt", "b.txt"], &[]);
 
         for name in ["", "a", "a.tx", "a.txtt", "c.txt", "zzz"] {
@@ -1436,7 +1153,6 @@ mod tests {
 
     #[test]
     fn a_directory_with_many_children_stays_consistent() {
-        // Enough entries that the binary search does real work.
         let names: Vec<String> = (0..512).map(|i| format!("entry_{i:04}.dat")).collect();
         let borrowed: Vec<&str> = names.iter().map(String::as_str).collect();
         let (_temp, node) = scanned(&borrowed, &[]);
@@ -1462,8 +1178,6 @@ mod tests {
         let file = temp.path().join("plain.txt");
         std::fs::write(&file, "x").expect("write");
 
-        // `DirNode` has no `PartialEq`, so match on the error rather than the
-        // whole `Result`.
         match scan(&file) {
             Err(error) => assert_eq!(error, AppError::NotFound),
             Ok(_) => panic!("scanning a plain file should not produce a listing"),

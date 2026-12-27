@@ -1,10 +1,3 @@
-//! Request-path handling.
-//!
-//! Normalisation is purely lexical: no syscalls, and no heap traffic at all
-//! when the request is already in canonical form (the overwhelmingly common
-//! case). The resulting key is what the caches are keyed on, which is what lets
-//! a warm request reach its payload without ever calling `canonicalize`.
-
 use crate::error::AppError;
 use cap_fs_ext::{DirExt as _, FollowSymlinks, OpenOptionsFollowExt as _};
 #[cfg(all(test, feature = "loom"))]
@@ -14,20 +7,13 @@ use std::path::{Path, PathBuf};
 #[cfg(all(test, not(feature = "loom")))]
 use std::sync::atomic::AtomicUsize;
 
-/// Filesystem access stays beneath this opened export root, and goes through no
-/// link: every directory on the way is opened from the one above it, and
-/// neither it nor what it leads to may be a symlink, or a junction on Windows.
-/// Nor may a file have a second name, which could be outside.
+/// Every directory is opened from the one above it, and no link is followed.
 pub(crate) struct Root {
     #[cfg(windows)]
     base: PathBuf,
     directory: cap_std::fs::Dir,
-    /// Whether an open whose path is cached never waits; see [`Self::open_now`].
     #[cfg(target_os = "linux")]
     local: bool,
-    /// Times the disk was gone to, but not an
-    /// [`Self::open_now`] that opened nothing. It also shows loom that each is a
-    /// step, and one that a change to the files does not commute with.
     #[cfg(test)]
     pub(crate) walks: AtomicUsize,
 }
@@ -47,11 +33,6 @@ impl Root {
         })
     }
 
-    /// `path` as the disk spells it.
-    ///
-    /// # Errors
-    ///
-    /// As [`Self::metadata`], which settles first that no link is on the way.
     #[cfg(windows)]
     pub(crate) fn spelling(&self, path: &Path) -> std::io::Result<PathBuf> {
         self.metadata(path)?;
@@ -68,15 +49,12 @@ impl Root {
             .map_err(|_| std::io::ErrorKind::NotFound.into())
     }
 
-    /// Only Windows finds a name spelled in another way.
     #[cfg(not(windows))]
     #[allow(clippy::unused_self, clippy::unnecessary_wraps)]
     pub(crate) fn spelling(&self, path: &Path) -> std::io::Result<PathBuf> {
         Ok(path.to_path_buf())
     }
 
-    /// Does `operation` on the directory `path` is in and its name there. The
-    /// operation is what refuses a link by that name.
     fn walk<T>(
         &self,
         path: &Path,
@@ -111,14 +89,7 @@ impl Root {
         })
     }
 
-    /// Opens a regular file whose path the kernel has cached, without waiting.
-    ///
-    /// `None` says only that this did not open it: [`Self::open`] settles why,
-    /// and everything a caller hears about a failure comes from there. That
-    /// covers a kernel or a sandbox without `openat2` or `RESOLVE_CACHED`.
-    ///
-    /// Links are refused as [`Self::open`] refuses them. Mounts beneath the root
-    /// are left to it too, as their filesystems were not checked.
+    /// `None` says only that this did not open it; [`Self::open`] settles why.
     #[cfg(target_os = "linux")]
     pub(crate) fn open_now(&self, path: &Path) -> Option<std::fs::File> {
         use rustix::fs::{Mode, OFlags, ResolveFlags};
@@ -130,8 +101,7 @@ impl Root {
         let file = rustix::fs::openat2(
             &self.directory,
             path,
-            // Without `NONBLOCK`, a FIFO would hold the caller until something
-            // wrote to it, and a lease until its holder let go.
+            // Without `NONBLOCK`, a FIFO or a lease would hold the caller.
             OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOCTTY | OFlags::NONBLOCK,
             Mode::empty(),
             ResolveFlags::BENEATH
@@ -154,7 +124,6 @@ impl Root {
         Some(file)
     }
 
-    /// Only Linux can be asked for an open that does not wait.
     #[cfg(not(target_os = "linux"))]
     #[allow(clippy::unused_self)]
     pub(crate) const fn open_now(&self, _path: &Path) -> Option<std::fs::File> {
@@ -165,9 +134,6 @@ impl Root {
         self.walk(path, |directory, name| directory.open_dir_nofollow(name))
     }
 
-    /// # Errors
-    ///
-    /// [`std::io::ErrorKind::NotFound`] for a link, besides what the disk says.
     pub(crate) fn metadata(&self, path: &Path) -> std::io::Result<cap_std::fs::Metadata> {
         let metadata = self.walk(path, |directory, name| directory.symlink_metadata(name))?;
 
@@ -179,13 +145,12 @@ impl Root {
     }
 }
 
-/// Whether this is a symlink, or a file with other hard links. A directory's
-/// links are its own and its children's `..`.
+/// A directory's links are its own and its children's `..`.
 pub(crate) fn is_link(metadata: &cap_std::fs::Metadata) -> bool {
     metadata.is_symlink() || !metadata.is_dir() && cap_fs_ext::MetadataExt::nlink(metadata) > 1
 }
 
-/// Opening a FIFO waits for a writer, which would keep the thread for good.
+/// Opening a FIFO waits for a writer.
 #[cfg(unix)]
 fn open_regular(directory: &cap_std::fs::Dir, name: &Path) -> std::io::Result<cap_std::fs::File> {
     use cap_std::fs::OpenOptionsExt as _;
@@ -194,7 +159,6 @@ fn open_regular(directory: &cap_std::fs::Dir, name: &Path) -> std::io::Result<ca
     options.read(true).follow(FollowSymlinks::No);
 
     let file = match directory.open_with(name, options.clone().custom_flags(libc::O_NONBLOCK)) {
-        // Only a regular file can be leased, and its holder has to let go.
         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
             directory.open_with(name, &options)?
         }
@@ -214,9 +178,7 @@ fn open_regular(directory: &cap_std::fs::Dir, name: &Path) -> std::io::Result<ca
     directory.open_with(name, options.read(true).follow(FollowSymlinks::No))
 }
 
-/// Whether `directory` is on a filesystem that opens a cached file from memory.
-/// A network or FUSE one asks its server even then, and one not named here
-/// might.
+/// A network or FUSE filesystem asks its server even for a cached file.
 #[cfg(target_os = "linux")]
 fn is_local(directory: &cap_std::fs::Dir) -> bool {
     rustix::fs::fstatfs(directory).is_ok_and(|filesystem| {
@@ -232,23 +194,10 @@ fn is_local(directory: &cap_std::fs::Dir) -> bool {
     })
 }
 
-/// Upper bound on path segments. Bounds the on-stack segment table and stops a
-/// pathological request from making the normaliser do unbounded work.
 const MAX_SEGMENTS: usize = 96;
 
-/// Upper bound on the raw request path.
 const MAX_LEN: usize = 4096;
 
-/// Reduce a request path to its canonical relative form.
-///
-/// Separators are unified to `/`, `.` and empty segments are dropped, and `..`
-/// pops a segment - underflowing past the root is a traversal attempt. The
-/// empty string denotes the served root itself.
-///
-/// # Errors
-///
-/// [`AppError::PathTraversal`] if the path escapes the root, is absurdly long
-/// or deep, or contains a segment that the OS would resolve outside the tree.
 pub fn normalize(raw: &str) -> Result<Cow<'_, str>, AppError> {
     if raw.len() > MAX_LEN {
         return Err(AppError::PathTraversal);
@@ -258,15 +207,10 @@ pub fn normalize(raw: &str) -> Result<Cow<'_, str>, AppError> {
     let mut segments = [(0usize, 0usize); MAX_SEGMENTS];
     let mut depth = 0usize;
 
-    // Stays false only while `raw` is byte-for-byte its own normal form, in
-    // which case the key can borrow straight out of the query string.
     let mut rewrite = false;
 
     let mut start = 0usize;
     for index in 0..=bytes.len() {
-        // Both separators split segments; only `/` survives into the key.
-        // Splitting on ASCII bytes can never land mid-codepoint, so the slices
-        // below are always on char boundaries.
         let separator = match bytes.get(index) {
             None | Some(b'/') => true,
             Some(b'\\') => {
@@ -321,9 +265,8 @@ fn check_segment(segment: &str) -> Result<(), AppError> {
         return Err(AppError::PathTraversal);
     }
 
-    // On Windows a segment holding ':' is a drive qualifier or an alternate
-    // data stream, and `Path::join` honours it by discarding the base entirely.
-    // On unix ':' is an ordinary filename byte, so this stays platform-gated.
+    // ':' is a drive or a stream on Windows, and `Path::join` would discard the
+    // base.
     #[cfg(windows)]
     {
         if segment.as_bytes().contains(&b':') {
@@ -342,11 +285,6 @@ pub fn push(key: &mut String, name: &str) {
     key.push_str(name);
 }
 
-/// The request key that names `path`.
-///
-/// Relative to `base`, segments joined by `/`, the empty string for `base`
-/// itself. `None` if `path` is not under `base` or a segment is not UTF-8,
-/// since no request could spell it.
 pub fn key_of(base: &Path, path: &Path) -> Option<String> {
     let relative = path.strip_prefix(base).ok()?;
     let mut key = String::with_capacity(relative.as_os_str().len());
@@ -362,16 +300,9 @@ pub fn key_of(base: &Path, path: &Path) -> Option<String> {
     Some(key)
 }
 
-/// Whether `canonical` is `path` itself.
-///
-/// On Windows, where the filesystem is case-insensitive and canonicalisation
-/// restores the on-disk case, a path that differs only by ASCII case still is; a
-/// non-ASCII case difference, or a short name, counts as an alias, which only
-/// costs the client a cache entry.
 pub fn spells(canonical: &Path, path: &Path) -> bool {
     canonical == path
         || cfg!(windows)
-            // Collected, so that both have the same separators.
             && path
                 .components()
                 .collect::<PathBuf>()
@@ -393,7 +324,6 @@ mod tests {
 
     #[test]
     fn already_canonical_paths_are_borrowed() {
-        // The point of the fast path: no allocation for the common request.
         assert!(matches!(normalize("a/b/c.txt"), Ok(Cow::Borrowed(_))));
         assert!(matches!(normalize("file.txt"), Ok(Cow::Borrowed(_))));
     }
@@ -436,7 +366,6 @@ mod tests {
     #[test]
     #[cfg(windows)]
     fn drive_and_stream_qualifiers_are_rejected() {
-        // `Path::join` honours these and would discard the base entirely.
         assert!(rejected("C:/Windows/win.ini"));
         assert!(rejected("C:\\Windows\\win.ini"));
         assert!(rejected("file.txt:hidden"));
@@ -456,8 +385,6 @@ mod tests {
             text
         }
 
-        /// A root holding `dir/file`, and beside it a directory outside the
-        /// root with a `file` of its own.
         fn tree() -> (tempfile::TempDir, PathBuf, Root) {
             let temp = tempfile::tempdir().unwrap();
             let above = std::fs::canonicalize(temp.path()).unwrap();
@@ -470,8 +397,6 @@ mod tests {
             (temp, base, root)
         }
 
-        /// A symlink the kernel can follow without waiting: it will not have to
-        /// write down when the link was last read, as that is in the future.
         fn link(target: impl AsRef<Path>, link: &Path) {
             use rustix::fs::{AtFlags, CWD, Timespec, Timestamps, UTIME_OMIT, utimensat};
 
@@ -571,8 +496,6 @@ mod tests {
             assert!(root.open_now(Path::new("dir/file")).is_none());
         }
 
-        /// Makes `openat2` fail with `error` for the rest of this thread, and
-        /// for the threads it starts.
         fn refuse_openat2(error: i32) {
             let statement = |code: u32, k: u32, skip: u8| libc::sock_filter {
                 code: code.try_into().unwrap(),
@@ -582,7 +505,6 @@ mod tests {
             };
             let openat2 = libc::SYS_openat2.try_into().unwrap();
             let error = error.unsigned_abs();
-            // The number of the call is what a filter's input starts with.
             let mut filter = [
                 statement(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, 0, 0),
                 statement(libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K, openat2, 1),
@@ -606,8 +528,6 @@ mod tests {
             assert!(refused, "{}", std::io::Error::last_os_error());
         }
 
-        // A kernel before 5.6 has no `openat2`, one before 5.12 refuses
-        // `RESOLVE_CACHED`, and some sandboxes deny a call they do not know.
         #[test]
         fn without_the_call_the_open_is_left_to_the_other() {
             for error in [libc::ENOSYS, libc::EINVAL, libc::EPERM] {
@@ -618,8 +538,6 @@ mod tests {
                     refuse_openat2(error);
                     assert!(root.open_now(path).is_none(), "{error}");
 
-                    // cap-std has a way round this one, which it would keep to
-                    // in every other test after `ENOSYS`.
                     if error == libc::EPERM {
                         assert_eq!(root.open(path).map(text).unwrap(), "inside");
                     }
@@ -629,10 +547,6 @@ mod tests {
             }
         }
 
-        // The directory of a file being opened is moved away, replaced by a
-        // link out of the root, and then by a link to where it went. Whichever
-        // of those steps an open falls between, in either way of opening, it
-        // finds the file inside or nothing.
         #[test]
         fn no_order_of_a_swap_and_an_open_leads_outside() {
             const STEPS: [(&str, &str); 4] = [
@@ -644,8 +558,6 @@ mod tests {
             let mut now = BTreeSet::<Option<String>>::new();
             let mut waited = Vec::new();
 
-            // How many steps are done by when the directory is opened, and by
-            // when the file is.
             for first in 0..=STEPS.len() {
                 for second in first..=STEPS.len() {
                     let (_temp, base, root) = tree();
