@@ -2009,9 +2009,6 @@ mod tests {
 
     mod cache {
         use super::*;
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use std::time::{Duration, Instant};
-        use tokio::time::timeout;
 
         #[tokio::test]
         async fn test_concurrent_cache_access_stress() {
@@ -2025,62 +2022,26 @@ mod tests {
                     .with_state(state.clone()),
             );
 
-            let request_count = Arc::new(AtomicUsize::new(0));
-            let error_count = Arc::new(AtomicUsize::new(0));
+            let requests = (0..100).map(|_| {
+                let app = Arc::clone(&app);
 
-            let mut handles = Vec::new();
-            for _task_id in 0..100 {
-                let app_clone = app.clone();
-                let request_count_clone = request_count.clone();
-                let error_count_clone = error_count.clone();
-
-                let handle = tokio::spawn(async move {
+                tokio::spawn(async move {
                     for _ in 0..5 {
                         let req = Request::builder()
                             .uri("/get_dir_info?path=test_dir")
                             .method("GET")
                             .body(Body::empty())
                             .unwrap();
+                        let resp = <axum::Router as Clone>::clone(&app).oneshot(req).await;
 
-                        match timeout(
-                            Duration::from_secs(5),
-                            <axum::Router as Clone>::clone(&app_clone).oneshot(req),
-                        )
-                        .await
-                        {
-                            Ok(Ok(resp)) => {
-                                if resp.status() == http::StatusCode::OK {
-                                    request_count_clone.fetch_add(1, Ordering::SeqCst);
-                                } else {
-                                    error_count_clone.fetch_add(1, Ordering::SeqCst);
-                                }
-                            }
-                            Ok(Err(_)) | Err(_) => {
-                                error_count_clone.fetch_add(1, Ordering::SeqCst);
-                            }
-                        }
+                        assert_eq!(resp.unwrap().status(), http::StatusCode::OK);
                     }
-                });
-                handles.push(handle);
-            }
+                })
+            });
 
-            let results = futures::future::join_all(handles).await;
-
-            for result in results {
+            for result in futures::future::join_all(requests).await {
                 result.unwrap();
             }
-
-            let successful_requests = request_count.load(Ordering::SeqCst);
-            let errors = error_count.load(Ordering::SeqCst);
-
-            assert!(
-                successful_requests > 0,
-                "Should have some successful requests"
-            );
-            assert!(
-                errors < successful_requests / 10,
-                "Error rate should be low"
-            );
         }
 
         #[tokio::test]
@@ -2165,48 +2126,26 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn test_cache_performance_improvement() {
+        async fn a_listing_is_read_from_disk_once() {
             let temp = tempfile::tempdir().unwrap();
-            let temp_dir = temp.path();
-            let state = setup_test_env(temp_dir);
-
-            let large_dir = temp_dir.join("large_dir");
-            fs::create_dir(&large_dir).unwrap();
-            for i in 0..100 {
-                File::create(large_dir.join(format!("file_{i:03}.txt")))
-                    .unwrap()
-                    .write_all(format!("content {i}").as_bytes())
-                    .unwrap();
-            }
+            let state = setup_test_env(temp.path());
 
             let app = Router::new()
                 .route("/get_dir_info", axum::routing::get(get_dir_info_handler))
-                .with_state(state.clone());
+                .with_state(state);
+            let listing = || async {
+                let req = Request::builder()
+                    .uri("/get_dir_info?path=test_dir")
+                    .body(Body::empty())
+                    .unwrap();
+                let resp = app.clone().oneshot(req).await.unwrap();
+                assert_eq!(resp.status(), http::StatusCode::OK);
+                resp.collect().await.unwrap().to_bytes()
+            };
 
-            let start = Instant::now();
-            let req = Request::builder()
-                .uri("/get_dir_info?path=large_dir")
-                .method("GET")
-                .body(Body::empty())
-                .unwrap();
-            let resp = app.clone().oneshot(req).await.unwrap();
-            let first_request_time = start.elapsed();
-            assert_eq!(resp.status(), http::StatusCode::OK);
-
-            let start = Instant::now();
-            let req = Request::builder()
-                .uri("/get_dir_info?path=large_dir")
-                .method("GET")
-                .body(Body::empty())
-                .unwrap();
-            let resp = app.oneshot(req).await.unwrap();
-            let second_request_time = start.elapsed();
-            assert_eq!(resp.status(), http::StatusCode::OK);
-
-            assert!(
-                second_request_time < first_request_time,
-                "Cache hit ({second_request_time:?}) should be at faster than miss ({first_request_time:?})"
-            );
+            let first = listing().await;
+            File::create(temp.path().join("test_dir/unreported")).unwrap();
+            assert_eq!(listing().await, first);
         }
 
         #[tokio::test]
@@ -3196,7 +3135,7 @@ mod tests {
             assert_eq!(batch.modified, vec!["test_dir/file_in_dir.txt".to_owned()]);
         }
 
-        #[tokio::test]
+        #[tokio::test(start_paused = true)]
         async fn a_client_that_is_up_to_date_is_held_until_something_changes() {
             let (_temp, state) = live(utils::cache::Config::default());
             let epoch = state.store.feed().epoch();
@@ -3219,12 +3158,9 @@ mod tests {
             assert_eq!(batch.modified, vec!["test_dir/file_in_dir.txt".to_owned()]);
         }
 
-        #[tokio::test]
+        #[tokio::test(start_paused = true)]
         async fn the_heartbeat_is_an_empty_batch_at_the_same_generation() {
-            let (_temp, state) = live(utils::cache::Config {
-                feed_hold: std::time::Duration::from_millis(20),
-                ..utils::cache::Config::default()
-            });
+            let (_temp, state) = live(utils::cache::Config::default());
             let epoch = state.store.feed().epoch();
 
             let batch = poll(&state, epoch, 0).await;
@@ -3474,35 +3410,43 @@ mod tests {
 
             start_fs_watcher(state.clone());
 
-            tokio::time::timeout(std::time::Duration::from_secs(30), async {
-                while !state.store.feed().is_live() {
-                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            while !state.store.feed().is_live() {
+                tokio::task::yield_now().await;
+            }
+
+            let epoch = state.store.feed().epoch();
+            let mut since = poll(&state, epoch, 0).await.generation;
+
+            fs::write(temp.path().join("test_dir/partial"), b"new").unwrap();
+            fs::rename(
+                temp.path().join("test_dir/partial"),
+                temp.path().join("other_test_dir/whole"),
+            )
+            .unwrap();
+            fs::write(temp.path().join("test_dir/file_in_dir.txt"), b"new").unwrap();
+
+            let expected = [
+                "created other_test_dir/whole",
+                "modified test_dir/file_in_dir.txt",
+                "removed test_dir/partial",
+            ];
+            let mut reported = std::collections::BTreeSet::new();
+
+            while reported.len() < expected.len() {
+                let batch = poll(&state, epoch, since).await;
+                assert!(!batch.reset);
+                since = batch.generation;
+
+                for (kind, paths) in [
+                    ("created", batch.created),
+                    ("modified", batch.modified),
+                    ("removed", batch.removed),
+                ] {
+                    reported.extend(paths.iter().map(|path| format!("{kind} {path}")));
                 }
+            }
 
-                let epoch = state.store.feed().epoch();
-                let since = poll(&state, epoch, 0).await.generation;
-
-                fs::write(temp.path().join("test_dir/partial"), b"new").unwrap();
-                fs::rename(
-                    temp.path().join("test_dir/partial"),
-                    temp.path().join("other_test_dir/whole"),
-                )
-                .unwrap();
-                fs::write(temp.path().join("test_dir/file_in_dir.txt"), b"new").unwrap();
-
-                loop {
-                    let batch = poll(&state, epoch, since).await;
-                    if batch.removed == ["test_dir/partial"]
-                        && batch.created == ["other_test_dir/whole"]
-                        && batch.modified == ["test_dir/file_in_dir.txt"]
-                    {
-                        break;
-                    }
-                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                }
-            })
-            .await
-            .expect("every name should be reported, and no other");
+            assert!(reported.iter().eq(expected));
         }
 
         #[tokio::test]
@@ -3648,7 +3592,7 @@ mod tests {
             assert_eq!(batch.generation, 1);
         }
 
-        #[tokio::test]
+        #[tokio::test(start_paused = true)]
         async fn a_held_poll_is_refused_when_the_watcher_fails() {
             let (_temp, state) = live(utils::cache::Config::default());
             let epoch = state.store.feed().epoch();
@@ -3689,7 +3633,7 @@ mod tests {
         }
 
         #[cfg(not(windows))]
-        #[tokio::test]
+        #[tokio::test(start_paused = true)]
         async fn the_watcher_takes_the_feed_live_once_it_is_watching() {
             let temp = tempfile::tempdir().unwrap();
             let state = setup_test_env(temp.path());
