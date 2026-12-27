@@ -528,7 +528,7 @@ mod tests {
 
     // A path answered before must never authorise a later open through a replaced
     // ancestor. Exercise the router and collect the body: checking only a
-    // canonicalisation helper would miss ServeFile's second pathname open.
+    // canonicalisation helper would miss the open that serves it.
     #[tokio::test]
     async fn warm_streamed_paths_cannot_escape_through_a_replaced_ancestor() {
         let root = tempfile::tempdir().unwrap();

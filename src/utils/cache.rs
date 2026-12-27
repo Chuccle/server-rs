@@ -1375,8 +1375,8 @@ mod tests {
 
     #[test]
     fn absent_names_miss_rather_than_returning_a_neighbour() {
-        // A hash-ordered index has no notion of "nearby", so a miss must not
-        // land on whatever happens to sit at the partition point.
+        // The search ends beside the names nearest the one asked for, and a
+        // miss must not return one of them.
         let (_temp, node) = scanned(&["a.txt", "b.txt"], &[]);
 
         for name in ["", "a", "a.tx", "a.txtt", "c.txt", "A.TXT", "zzz"] {
@@ -1386,8 +1386,7 @@ mod tests {
 
     #[test]
     fn a_directory_with_many_children_stays_consistent() {
-        // Enough entries that the binary search does real work, and enough to
-        // shake out an off-by-one in the offset array.
+        // Enough entries that the binary search does real work.
         let names: Vec<String> = (0..512).map(|i| format!("entry_{i:04}.dat")).collect();
         let borrowed: Vec<&str> = names.iter().map(String::as_str).collect();
         let (_temp, node) = scanned(&borrowed, &[]);

@@ -80,8 +80,8 @@ Criterion times a *batch* of iterations and divides, which amortises the timer
 down to nothing. That matters here: several of these operations are ~20 ns, and
 a per-iteration timestamp would be a large fraction of the measurement.
 
-These are branch-only — `master`'s internals have different names, so only the
-`loadgen` numbers compare across the two.
+A change that renames what a benchmark calls has no baseline here, so only the
+`loadgen` numbers compare across it.
 
 ## Why not `rdtsc`
 
@@ -142,19 +142,19 @@ not the server. Anchor the pattern (`pkill -f "^${BIN} "`) or match on
 something the caller's own argv can't contain.
 
 A warm request should show zero marginal `statx`/`openat`/`getdents64` — pure
-socket work. If it does not, a cache tier is missing. Measured this way on this
-branch: `statx` was bit-for-bit identical (6020) between a 50-request and a
+socket work. If it does not, a cache tier is missing. Measured this way,
+`statx` was bit-for-bit identical (6020) between a 50-request and a
 250-request run of `/get_dir_info` against a 3000-file directory — zero
-marginal filesystem syscalls per warm request. The same test against an
-unmodified `master` showed exactly +1 `statx` and +3 `lstat` per additional
+marginal filesystem syscalls per warm request. The same test against
+`master` as it then was showed exactly +1 `statx` and +3 `lstat` per additional
 request, from `canonicalize` walking path components on every hit regardless
 of cache state.
 
 ## perf / hardware counters may not be available at all
 
 `perf_event_open` needs `CAP_SYS_ADMIN`, which plain `docker run` (no
-`--privileged`, no `--cap-add=SYS_ADMIN`) does not grant — confirmed on this
-branch: `perf stat` failed with "No permission to enable ... event" for
+`--privileged`, no `--cap-add=SYS_ADMIN`) does not grant — confirmed:
+`perf stat` failed with "No permission to enable ... event" for
 *every* event tried, hardware counters and pure software ones (`task-clock`,
 `context-switches`) alike. Escalating a running container's privileges just to
 get `perf` numbers is a bigger, riskier intervention than a benchmarking pass

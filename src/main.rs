@@ -1,8 +1,7 @@
 //! Thin entry point.
 //!
-//! Everything lives in the library target so that `benches/` and `tests/` can
-//! reach the hot paths directly - a binary-only crate is not reachable from
-//! either.
+//! Everything lives in the library target so that `benches/` can reach the hot
+//! paths directly - a binary-only crate is not reachable from there.
 
 /// The Linux binary that ships is a static musl one, whose own allocator
 /// serialises every worker. Elsewhere the platform's allocator is as fast.

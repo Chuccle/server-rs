@@ -113,7 +113,7 @@ fn bench_encode_entry(c: &mut Criterion) {
 /// with no parallelism to offset it. Measured slower than this module's
 /// `stat_children` at every size tried (16/512/8192 entries), by roughly
 /// 20-200%, worst at the largest size - the opposite of what pulling it in
-/// would be for. See `BENCHMARKING.md` for the numbers.
+/// would be for. See `BENCHMARKING.md` for why.
 fn bench_scan(c: &mut Criterion) {
     let mut group = c.benchmark_group("dir_node/scan");
     group.sample_size(20);
