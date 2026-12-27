@@ -14,6 +14,7 @@ cargo clippy --locked --all-targets -- -D warnings
 
 - `build.rs` runs `flatc`, which must match the `flatbuffers` crate version. `tools/setup.sh` builds it from `buildtools/flatbuffers` and caches it. The script also works as the setup step of any hosted Linux environment.
 - CI (`.github/workflows/rust.yml`) tests two feature sets: no default features, and `logging` (the default).
+- The tests in `src/utils/ordering.rs` run requests and changes to the files in every order [loom](https://docs.rs/loom) finds for them: `TMPDIR=/dev/shm cargo test --release --features loom --lib ordering`. Each order works on files of its own, hence `/dev/shm`. The other tests do not run with that feature.
 - The Windows build cross-compiles from Linux, as CI's `windows` job does: `cargo build --release --locked --target x86_64-pc-windows-gnu`. This needs mingw-w64 (Debian/Ubuntu package `gcc-mingw-w64-x86-64`).
 - Containers often run as root, which ignores file permissions. `test_permission_denied` detects that and skips instead of failing.
 

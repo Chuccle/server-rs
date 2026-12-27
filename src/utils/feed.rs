@@ -48,8 +48,11 @@
 //! [`Config::feed_hold`]: crate::utils::cache::Config::feed_hold
 
 use crate::generated::blorg_meta_flat as fb;
+#[cfg(all(test, feature = "loom"))]
+use crate::utils::explored::watch;
 use bytes::Bytes;
 use std::collections::{HashMap, VecDeque};
+#[cfg(not(all(test, feature = "loom")))]
 use tokio::sync::watch;
 
 /// What happened to a path.
