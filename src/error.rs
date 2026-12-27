@@ -4,6 +4,8 @@ pub enum AppError {
     PathTraversal,
     #[error("Resource not found")]
     NotFound,
+    #[error("Folder not found")]
+    FolderNotFound,
     #[error("Permission denied")]
     PermissionDenied,
     #[error("Internal server error")]
@@ -52,13 +54,22 @@ impl axum::response::IntoResponse for AppError {
 
         let status = match self {
             Self::PermissionDenied | Self::PathTraversal => axum::http::StatusCode::FORBIDDEN,
-            Self::NotFound => axum::http::StatusCode::NOT_FOUND,
+            Self::NotFound | Self::FolderNotFound => axum::http::StatusCode::NOT_FOUND,
             Self::Internal => axum::http::StatusCode::INTERNAL_SERVER_ERROR,
             Self::BadRequest => axum::http::StatusCode::BAD_REQUEST,
             Self::FeedUnavailable => axum::http::StatusCode::SERVICE_UNAVAILABLE,
         };
 
-        axum::response::IntoResponse::into_response(status)
+        let mut response = axum::response::IntoResponse::into_response(status);
+
+        if self == Self::FolderNotFound {
+            response.headers_mut().insert(
+                "x-not-found",
+                axum::http::HeaderValue::from_static("folder"),
+            );
+        }
+
+        response
     }
 }
 
@@ -93,6 +104,7 @@ mod tests {
         for error in [
             AppError::PathTraversal,
             AppError::NotFound,
+            AppError::FolderNotFound,
             AppError::PermissionDenied,
             AppError::Internal,
             AppError::BadRequest,

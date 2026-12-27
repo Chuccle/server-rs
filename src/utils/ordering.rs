@@ -202,7 +202,8 @@ fn found(server: &Server, asked: &str) -> (Option<(u64, String)>, Freshness) {
             (Some((entry.size(), path)), freshness)
         }
         Err(error) => {
-            assert_eq!(error, AppError::NotFound);
+            let missing = [AppError::NotFound, AppError::FolderNotFound];
+            assert!(missing.contains(&error), "{error}");
             (None, Freshness::Vouched)
         }
     }

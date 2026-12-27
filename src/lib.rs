@@ -500,6 +500,66 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn a_404_says_when_a_folder_is_what_is_missing() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        fs::create_dir(outside.path().join("dir")).unwrap();
+        fs::write(outside.path().join("file"), b"x").unwrap();
+        fs::create_dir(root.path().join("dir")).unwrap();
+        fs::write(root.path().join("dir/file"), b"x").unwrap();
+        fs::write(root.path().join("hard"), b"x").unwrap();
+        fs::hard_link(root.path().join("hard"), root.path().join("dir/hard")).unwrap();
+        link_dir(outside.path(), &root.path().join("link"));
+        link_dir(
+            &outside.path().join("absent"),
+            &root.path().join("dangling"),
+        );
+        let state = Arc::new(AppState::new(root.path(), utils::cache::Config::default()).unwrap());
+        let app = build_router(state);
+
+        for state in ["cold", "warm"] {
+            for (path, folder) in [
+                ("missing", false),
+                ("dir/missing", false),
+                ("link", false),
+                ("dangling", false),
+                ("missing/file", true),
+                ("missing/dir/file", true),
+                ("dir/missing/file", true),
+                ("dir/file/below", true),
+                ("dir/file/below/file", true),
+                ("hard/below", true),
+                ("link/file", true),
+                ("link/missing", true),
+                ("link/dir/file", true),
+                ("dangling/file", true),
+            ] {
+                for endpoint in ["get_file", "get_dir_entry_info", "get_dir_info"] {
+                    let uri = format!("/{endpoint}?path={path}");
+                    let request = Request::builder().uri(&uri).body(Body::empty()).unwrap();
+                    let response = app.clone().oneshot(request).await.unwrap();
+                    let said = response.headers().get("x-not-found");
+
+                    assert_eq!(response.status(), http::StatusCode::NOT_FOUND, "{uri}");
+                    assert_eq!(
+                        said.is_some_and(|said| said == "folder"),
+                        folder,
+                        "{state} {uri}"
+                    );
+                }
+            }
+
+            for warm in ["get_dir_info?path=&subtree=64", "get_file?path=dir/file"] {
+                let request = Request::builder()
+                    .uri(format!("/{warm}"))
+                    .body(Body::empty());
+                let response = app.clone().oneshot(request.unwrap()).await.unwrap();
+                assert_eq!(response.status(), http::StatusCode::OK, "{warm}");
+            }
+        }
+    }
+
     #[cfg(windows)]
     #[tokio::test]
     async fn a_junction_stream_or_device_does_not_lead_outside() {
