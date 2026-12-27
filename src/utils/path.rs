@@ -334,6 +334,14 @@ fn check_segment(segment: &str) -> Result<(), AppError> {
     Ok(())
 }
 
+pub fn push(key: &mut String, name: &str) {
+    if !key.is_empty() {
+        key.push('/');
+    }
+
+    key.push_str(name);
+}
+
 /// The request key that names `path`.
 ///
 /// Relative to `base`, segments joined by `/`, the empty string for `base`
@@ -348,11 +356,7 @@ pub fn key_of(base: &Path, path: &Path) -> Option<String> {
             return None;
         };
 
-        if !key.is_empty() {
-            key.push('/');
-        }
-
-        key.push_str(segment.to_str()?);
+        push(&mut key, segment.to_str()?);
     }
 
     Some(key)

@@ -45,7 +45,7 @@ use crate::error::AppError;
 #[cfg(all(test, feature = "loom"))]
 use crate::utils::explored::{self as sync, spawn_blocking};
 use crate::utils::feed::{Feed, Kind};
-use crate::utils::{flat, meta::RawMeta, path};
+use crate::utils::{flat, meta::RawMeta, names, path};
 use bytes::Bytes;
 use foldhash::fast::RandomState;
 use futures_util::future::join_all;
@@ -97,7 +97,7 @@ impl Default for Config {
 pub struct DirNode {
     listing: Bytes,
     own: RawMeta,
-    /// In name order.
+    /// Sorted by `names::compare`, without equals.
     children: Box<[(Box<str>, RawMeta)]>,
     weight: usize,
 }
@@ -213,7 +213,19 @@ impl DirNode {
 
         let mut children = list_children(directory)?;
 
-        children.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+        children.sort_unstable_by(|(left, _), (right, _)| {
+            names::compare(left, right).then_with(|| left.cmp(right))
+        });
+
+        children.dedup_by(|(name, _), (first, _)| {
+            let same = names::compare(first, name).is_eq();
+
+            if same {
+                log::warn!("Leaving out {name:?}: only case tells it from {first:?}");
+            }
+
+            same
+        });
 
         Ok(Self::of(RawMeta::from_cap(&own_metadata), children))
     }
@@ -267,16 +279,15 @@ impl DirNode {
             .map(|(name, _)| name)
     }
 
-    /// Metadata for one child, by its exact on-disk name.
-    ///
-    /// In any other case it is not found, on Windows too.
-    pub fn child(&self, name: &str) -> Option<RawMeta> {
+    pub fn child(&self, name: &str) -> Option<(&str, RawMeta)> {
         let position = self
             .children
-            .binary_search_by(|(child, _)| (**child).cmp(name))
+            .binary_search_by(|(child, _)| names::compare(child, name))
             .ok()?;
 
-        self.children.get(position).map(|(_, meta)| *meta)
+        self.children
+            .get(position)
+            .map(|(name, meta)| (&**name, *meta))
     }
 }
 
@@ -617,11 +628,8 @@ impl Store {
                 let parent = u32::try_from(depth.start + parent).map_err(|_| AppError::Internal)?;
 
                 for (subdirectory, name) in node.subdirectories().enumerate() {
-                    let child_key = if dir_key.is_empty() {
-                        name.to_owned()
-                    } else {
-                        format!("{dir_key}/{name}")
-                    };
+                    let mut child_key = dir_key.clone();
+                    path::push(&mut child_key, name);
 
                     // A name a request could not spell (a separator inside it
                     // on unix, a ':' on Windows) has no key of its own to list
@@ -685,9 +693,7 @@ impl Store {
         (freshness == Freshness::Vouched).then_some(node)
     }
 
-    /// Serialised metadata for a single entry.
-    ///
-    /// Read out of the parent directory's node rather than a cache of its own.
+    /// Serialised metadata for a single entry, found in any case.
     ///
     /// # Errors
     ///
@@ -699,36 +705,56 @@ impl Store {
         // itself out of its own node.
         if key.is_empty() {
             let (node, freshness) = self.directory(&key).await?;
-            return Ok((flat::entry(&node.own()), freshness));
+            return Ok((flat::entry(&node.own(), None), freshness));
         }
 
-        let (parent, name) = key.rsplit_once('/').unwrap_or(("", &key));
+        let mut path = String::with_capacity(key.len());
+        let mut freshness = Freshness::Vouched;
+        let mut rest = Some(&*key);
 
-        if let Ok((node, freshness)) = self.directory(parent).await
-            && let Some(meta) = node.child(name)
-        {
-            return Ok((flat::entry(&meta), freshness));
+        while let Some(asked) = rest {
+            let (name, beneath) = asked
+                .split_once('/')
+                .map_or((asked, None), |(name, beneath)| (name, Some(beneath)));
+            let listed = self.directory(&path).await.ok();
+            let child = listed.as_ref().and_then(|(node, listed)| {
+                let (name, meta) = node.child(name)?;
+                Some((name, meta, *listed))
+            });
+
+            let Some((name, meta, listed)) = child else {
+                path::push(&mut path, asked);
+                break;
+            };
+
+            path::push(&mut path, name);
+            freshness = freshness.and(listed);
+            rest = beneath;
+
+            if rest.is_none() {
+                return Ok((flat::entry(&meta, respelled(&path, &key)), freshness));
+            }
         }
 
-        // The parent could not be listed, or the entry appeared after it was
-        // scanned and the watcher has not caught up yet: look at the entry
-        // itself rather than hide a readable one behind an unreadable or stale
-        // parent.
+        // The parent may be unreadable, or its listing older than the entry.
         let generation = self.feed.current();
-        let path = PathBuf::from(&*key);
+        let on_disk = PathBuf::from(&path);
         let root = Arc::clone(&self.root);
         let (meta, named) = spawn_blocking(move || {
-            let canonical = root.spelling(&path)?;
+            let canonical = root.spelling(&on_disk)?;
             let meta = RawMeta::from_cap(&root.metadata(&canonical)?);
 
-            Ok::<_, AppError>((meta, path::spells(&canonical, &path)))
+            Ok::<_, AppError>((meta, path::spells(&canonical, &on_disk)))
         })
         .await??;
         #[cfg(test)]
         self.overtake_if_due();
         let current = self.feed.current() == generation;
 
-        Ok((flat::entry(&meta), Freshness::of(named && current)))
+        Ok((
+            flat::entry(&meta, respelled(&path, &key)),
+            freshness.and(Freshness::of(named && current)),
+        ))
     }
 
     /// Resolve a file request and decide how to serve it.
@@ -901,6 +927,10 @@ impl Store {
     }
 }
 
+fn respelled<'path>(path: &'path str, asked: &str) -> Option<&'path str> {
+    (path != asked).then_some(path)
+}
+
 /// Open once, then decide from the handle's own metadata whether to hold the
 /// file resident. Reading metadata off the open handle rather than the path
 /// saves a syscall and closes the window where the path could change underneath
@@ -1061,6 +1091,109 @@ mod tests {
         }
     }
 
+    async fn entry(store: &Store, asked: &str) -> Result<(u64, Option<String>), AppError> {
+        let (bytes, freshness) = store.entry_metadata(asked).await?;
+        assert_eq!(freshness, Freshness::Vouched);
+        let entry =
+            flatbuffers::root::<crate::generated::blorg_meta_flat::DirectoryEntryMetadata>(&bytes)
+                .unwrap();
+
+        Ok((entry.size(), entry.path().map(str::to_owned)))
+    }
+
+    #[tokio::test]
+    async fn an_entry_is_found_in_any_case_and_says_how_it_is_spelled() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("Média/Sub")).unwrap();
+        std::fs::write(root.path().join("Média/Sub/File.txt"), b"found").unwrap();
+        let store = Store::new(root.path(), Config::default()).unwrap();
+        let spelled = "Média/Sub/File.txt";
+
+        assert_eq!(entry(&store, spelled).await.unwrap(), (5, None));
+        for asked in [
+            "Média/Sub/FILE.TXT",
+            "/média\\sub/file.TXT",
+            "MÉDIA/SUB/File.txt",
+        ] {
+            let found = entry(&store, asked).await.unwrap();
+            assert_eq!(found, (5, Some(spelled.to_owned())), "{asked}");
+        }
+        for asked in [
+            "média/sub/file.tx",
+            "média/su/file.txt",
+            "media/sub/file.txt",
+        ] {
+            let missed = entry(&store, asked).await;
+            assert_eq!(missed.unwrap_err(), AppError::NotFound, "{asked}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn of_names_that_differ_only_in_case_every_spelling_leads_to_the_first() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::new(root.path(), Config::default()).unwrap();
+        for (path, size) in [
+            ("Sub/file", 1),
+            ("sub/FILE", 2),
+            ("sub/file", 3),
+            ("sub/x", 4),
+        ] {
+            let path = root.path().join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, vec![0; size]).unwrap();
+        }
+
+        assert_eq!(store.directory("").await.unwrap().0.entries(), 1);
+        assert_eq!(entry(&store, "Sub/file").await.unwrap(), (1, None));
+        for asked in ["sub/file", "sub/FILE", "SUB/File"] {
+            let found = entry(&store, asked).await.unwrap();
+            assert_eq!(found, (1, Some("Sub/file".to_owned())), "{asked}");
+        }
+        assert_eq!(
+            entry(&store, "sub/x").await.unwrap_err(),
+            AppError::NotFound
+        );
+
+        std::fs::remove_dir_all(root.path().join("Sub")).unwrap();
+        store.invalidate_subtree(&[store.base().join("Sub")]);
+        for asked in ["sub/file", "Sub/File"] {
+            let found = entry(&store, asked).await.unwrap();
+            assert_eq!(found, (2, Some("sub/FILE".to_owned())), "{asked}");
+        }
+        assert_eq!(entry(&store, "sub/x").await.unwrap(), (4, None));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_child_is_the_first_of_all_that_its_name_can_mean() {
+        let letters = ["a", "A", "b", "B", "_", "é", "É", "ß", "ı", "I", "i", "😀"];
+        let mut every: Vec<String> = letters.map(str::to_owned).into();
+        every.extend(
+            letters
+                .iter()
+                .flat_map(|a| letters.map(|b| format!("{a}{b}"))),
+        );
+
+        for skipped in 0..7 {
+            let mut names: Vec<_> = every.iter().skip(skipped).step_by(3).collect();
+            names.sort();
+            let borrowed: Vec<_> = names.iter().map(|name| name.as_str()).collect();
+            let (_temp, node) = scanned(&borrowed, &[]);
+
+            for asked in &every {
+                let first = borrowed
+                    .iter()
+                    .find(|name| names::compare(name, asked).is_eq());
+                let found = node.child(asked).map(|(name, _)| name);
+                assert_eq!(found, first.copied(), "{asked}");
+            }
+            for name in node.children().map(|(name, _)| name) {
+                assert_eq!(node.child(name).unwrap().0, name);
+            }
+        }
+    }
+
     // What a load that was overtaken read is not kept, and what one that was
     // not is: asking again does not go back to the disk.
     #[tokio::test]
@@ -1074,12 +1207,12 @@ mod tests {
             let walks = || store.root.walks.load(Ordering::Relaxed);
             store.overtake_load(1);
             assert_eq!(ask(&store, endpoint).await, Freshness::Unvouched);
-            let load = walks();
-
-            for _ in 0..2 {
-                assert_eq!(ask(&store, endpoint).await, Freshness::Vouched);
-                assert_eq!(walks(), 2 * load);
-            }
+            let overtaken = walks();
+            assert_eq!(ask(&store, endpoint).await, Freshness::Vouched);
+            let kept = walks();
+            assert!(kept > overtaken);
+            assert_eq!(ask(&store, endpoint).await, Freshness::Vouched);
+            assert_eq!(walks(), kept);
         }
     }
 
@@ -1220,7 +1353,7 @@ mod tests {
         std::fs::write(base.join("dir.").join("dotted"), b"xy").unwrap();
         let store = Store::new(root.path(), Config::default()).unwrap();
         let (node, _) = store.directory("dir.").await.unwrap();
-        assert_eq!(node.child("dotted").map(|meta| meta.size), Some(2));
+        assert_eq!(node.child("dotted").map(|(_, meta)| meta.size), Some(2));
         assert!(node.child("plain").is_none());
     }
 
@@ -1245,7 +1378,7 @@ mod tests {
         };
         assert!(store.base().to_str().unwrap().starts_with(r"\\?\UNC\"));
         let (node, _) = store.directory("").await.unwrap();
-        assert_eq!(node.child("file").map(|meta| meta.size), Some(1));
+        assert_eq!(node.child("file").map(|(_, meta)| meta.size), Some(1));
     }
 
     fn scan(path: &Path) -> Result<DirNode, AppError> {
@@ -1277,7 +1410,7 @@ mod tests {
         let (_temp, node) = scanned(&files, &["sub", "another"]);
 
         for name in files {
-            let meta = node.child(name).unwrap_or_else(|| panic!("missing {name}"));
+            let (_, meta) = node.child(name).unwrap_or_else(|| panic!("missing {name}"));
             assert!(!meta.is_dir, "{name} should be a file");
             // Each file was written with its own name as contents.
             let expected = u64::try_from(name.len()).expect("length fits");
@@ -1285,7 +1418,7 @@ mod tests {
         }
 
         for name in ["sub", "another"] {
-            let meta = node.child(name).unwrap_or_else(|| panic!("missing {name}"));
+            let (_, meta) = node.child(name).unwrap_or_else(|| panic!("missing {name}"));
             assert!(meta.is_dir, "{name} should be a directory");
         }
     }
@@ -1296,7 +1429,7 @@ mod tests {
         // miss must not return one of them.
         let (_temp, node) = scanned(&["a.txt", "b.txt"], &[]);
 
-        for name in ["", "a", "a.tx", "a.txtt", "c.txt", "A.TXT", "zzz"] {
+        for name in ["", "a", "a.tx", "a.txtt", "c.txt", "zzz"] {
             assert!(node.child(name).is_none(), "{name:?} should not be found");
         }
     }

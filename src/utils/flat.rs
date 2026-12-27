@@ -11,8 +11,6 @@ use crate::utils::meta::RawMeta;
 use bytes::Bytes;
 use std::sync::Arc;
 
-/// A single entry's table is five scalars plus a vtable; this comfortably
-/// covers it without a realloc.
 const ENTRY_CAPACITY: usize = 96;
 
 /// Table, vtable slot, offset and padding for one child in a listing.
@@ -26,10 +24,6 @@ const DESCENDANT_BYTES: usize = 48;
 
 thread_local! {
     /// One builder per worker thread, reused for the life of the process.
-    ///
-    /// `DirectoryEntryMetadata` is five scalars, so this buffer is allocated
-    /// once on first use and never grows again - which takes a malloc out of
-    /// every single-entry request.
     static ENTRY_BUILDER: std::cell::RefCell<flatbuffers::FlatBufferBuilder<'static>> =
         std::cell::RefCell::new(flatbuffers::FlatBufferBuilder::with_capacity(ENTRY_CAPACITY));
 }
@@ -40,10 +34,11 @@ thread_local! {
 /// that caching the result per child would cost more memory than it saves time.
 /// The output has to be its own allocation regardless: slices of a shared blob
 /// would not be eight-byte aligned, which a `FlatBuffer` reader requires.
-pub fn entry(meta: &RawMeta) -> Bytes {
+pub fn entry(meta: &RawMeta, path: Option<&str>) -> Bytes {
     ENTRY_BUILDER.with_borrow_mut(|builder| {
         builder.reset();
 
+        let path = path.map(|path| builder.create_string(path));
         let table = fb::DirectoryEntryMetadata::create(
             builder,
             &fb::DirectoryEntryMetadataArgs {
@@ -52,6 +47,7 @@ pub fn entry(meta: &RawMeta) -> Bytes {
                 modified: meta.modified,
                 accessed: meta.accessed,
                 directory: meta.is_dir,
+                path,
             },
         );
 

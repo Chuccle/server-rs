@@ -7,6 +7,7 @@ pub mod http;
 #[cfg(feature = "logging")]
 pub mod logging;
 pub mod meta;
+mod names;
 #[cfg(all(test, feature = "loom"))]
 mod ordering;
 pub mod path;

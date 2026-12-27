@@ -97,7 +97,7 @@ fn bench_encode_entry(c: &mut Criterion) {
     };
 
     c.bench_function("flat/entry", |b| {
-        b.iter(|| flat::entry(black_box(&meta)));
+        b.iter(|| flat::entry(black_box(&meta), None));
     });
 }
 
@@ -170,6 +170,19 @@ fn bench_warm_store(c: &mut Criterion) {
             },
         );
     }
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir_all(temp.path().join("media/shows/one/season")).expect("directories");
+    std::fs::write(temp.path().join("media/shows/one/season/file"), b"x").expect("write");
+    let store = cache::Store::new(temp.path(), cache::Config::default()).expect("store");
+
+    group.bench_function("entry_metadata/nested", |b| {
+        b.to_async(&runtime).iter(|| async {
+            store
+                .entry_metadata(black_box("media/shows/one/season/file"))
+                .await
+        });
+    });
 
     group.finish();
 }
