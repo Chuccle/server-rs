@@ -9,6 +9,7 @@ use futures_util::future::join_all;
 #[cfg(not(all(test, feature = "loom")))]
 use quick_cache::sync;
 use std::borrow::Cow;
+use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -40,9 +41,74 @@ impl Default for Config {
 pub struct DirNode {
     listing: Bytes,
     own: RawMeta,
-    /// Sorted by `names::compare`, without equals.
-    children: Box<[(Box<str>, RawMeta)]>,
-    weight: usize,
+    children: Children,
+}
+
+pub struct Children {
+    names: Box<str>,
+    offsets: Box<[usize]>,
+    metadata: Box<[RawMeta]>,
+}
+
+impl Children {
+    fn of(children: &[(Box<str>, RawMeta)]) -> Self {
+        let mut names = String::with_capacity(children.iter().map(|(name, _)| name.len()).sum());
+        let mut offsets = Vec::with_capacity(children.len() + 1);
+        offsets.push(0);
+
+        for (name, _) in children {
+            names.push_str(name);
+            offsets.push(names.len());
+        }
+
+        Self {
+            names: names.into_boxed_str(),
+            offsets: offsets.into_boxed_slice(),
+            metadata: children.iter().map(|(_, metadata)| *metadata).collect(),
+        }
+    }
+
+    #[inline]
+    pub const fn count(&self) -> usize {
+        self.metadata.len()
+    }
+
+    #[inline]
+    pub const fn names_len(&self) -> usize {
+        self.names.len()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&str, RawMeta)> {
+        (0..self.count()).map(|position| self.at(position))
+    }
+
+    fn at(&self, position: usize) -> (&str, RawMeta) {
+        (self.name(position), self.metadata[position])
+    }
+
+    fn name(&self, position: usize) -> &str {
+        &self.names[self.offsets[position]..self.offsets[position + 1]]
+    }
+
+    fn find(&self, name: &str) -> Option<(&str, RawMeta)> {
+        let (mut from, mut to) = (0, self.count());
+
+        while from < to {
+            let middle = from.midpoint(to);
+
+            match names::compare(self.name(middle), name) {
+                Ordering::Less => from = middle + 1,
+                Ordering::Greater => to = middle,
+                Ordering::Equal => return Some(self.at(middle)),
+            }
+        }
+
+        None
+    }
+
+    fn bytes(&self) -> usize {
+        self.names.len() + size_of_val(&*self.offsets) + size_of_val(&*self.metadata)
+    }
 }
 
 #[cfg(not(windows))]
@@ -133,24 +199,13 @@ impl DirNode {
             same
         });
 
-        Ok(Self::of(RawMeta::from_cap(&own_metadata), children))
-    }
+        let children = Children::of(&children);
 
-    fn of(own: RawMeta, children: Vec<(Box<str>, RawMeta)>) -> Self {
-        let listing = flat::listing(&children);
-
-        let footprint = listing.len()
-            + children
-                .iter()
-                .map(|child| size_of_val(child) + child.0.len())
-                .sum::<usize>();
-
-        Self {
-            listing,
-            own,
-            children: children.into_boxed_slice(),
-            weight: footprint,
-        }
+        Ok(Self {
+            listing: flat::listing(&children),
+            own: RawMeta::from_cap(&own_metadata),
+            children,
+        })
     }
 
     #[inline]
@@ -165,11 +220,11 @@ impl DirNode {
 
     #[inline]
     pub const fn entries(&self) -> usize {
-        self.children.len()
+        self.children.count()
     }
 
     pub fn children(&self) -> impl Iterator<Item = (&str, RawMeta)> {
-        self.children.iter().map(|(name, meta)| (&**name, *meta))
+        self.children.iter()
     }
 
     pub fn subdirectories(&self) -> impl Iterator<Item = &str> {
@@ -179,14 +234,7 @@ impl DirNode {
     }
 
     pub fn child(&self, name: &str) -> Option<(&str, RawMeta)> {
-        let position = self
-            .children
-            .binary_search_by(|(child, _)| names::compare(child, name))
-            .ok()?;
-
-        self.children
-            .get(position)
-            .map(|(name, meta)| (&**name, *meta))
+        self.children.find(name)
     }
 }
 
@@ -252,7 +300,7 @@ trait Weigh {
 
 impl Weigh for Arc<DirNode> {
     fn bytes(&self) -> usize {
-        self.weight
+        self.listing.len() + self.children.bytes()
     }
 }
 

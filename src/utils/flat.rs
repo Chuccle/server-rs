@@ -1,5 +1,5 @@
 use crate::generated::blorg_meta_flat as fb;
-use crate::utils::cache::DirNode;
+use crate::utils::cache::{Children, DirNode};
 use crate::utils::meta::RawMeta;
 use bytes::Bytes;
 use std::sync::Arc;
@@ -40,14 +40,10 @@ pub fn entry(meta: &RawMeta, path: Option<&str>) -> Bytes {
     })
 }
 
-pub fn listing(children: &[(Box<str>, RawMeta)]) -> Bytes {
+pub fn listing(children: &Children) -> Bytes {
     let mut builder = flatbuffers::FlatBufferBuilder::with_capacity(estimate(children));
 
-    let directory = directory(
-        &mut builder,
-        children.iter().map(|(name, meta)| (&**name, *meta)),
-        None,
-    );
+    let directory = directory(&mut builder, children.iter(), None);
 
     builder.finish(directory, None);
 
@@ -137,10 +133,6 @@ fn directory<'fbb, 'name>(
     )
 }
 
-fn estimate(children: &[(Box<str>, RawMeta)]) -> usize {
-    children
-        .iter()
-        .map(|(name, _)| name.len() + LISTING_BYTES_PER_CHILD)
-        .sum::<usize>()
-        + LISTING_HEADER
+const fn estimate(children: &Children) -> usize {
+    children.names_len() + children.count() * LISTING_BYTES_PER_CHILD + LISTING_HEADER
 }
