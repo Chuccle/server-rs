@@ -564,6 +564,15 @@ impl Store {
             return Ok((flat::entry(&node.own(), None), freshness));
         }
 
+        let (parent, name) = key.rsplit_once('/').unwrap_or(("", &key));
+
+        if let Some(node) = self.dirs.get(Path::new(parent))
+            && let Some((listed, meta)) = node.child(name)
+            && listed == name
+        {
+            return Ok((flat::entry(&meta, None), Freshness::Vouched));
+        }
+
         let mut path = String::with_capacity(key.len());
         let mut freshness = Freshness::Vouched;
         let mut rest = Some(&*key);
@@ -917,6 +926,20 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn an_entry_whose_directory_is_cached_needs_none_above_it() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("a/b")).unwrap();
+        std::fs::write(root.path().join("a/b/file"), b"found").unwrap();
+        let store = Store::new(root.path(), Config::default()).unwrap();
+        store.directory("a/b").await.unwrap();
+        let walks = store.root.walks.load(Ordering::Relaxed);
+
+        assert_eq!(entry(&store, "a/b/file").await.unwrap(), (5, None));
+        assert_eq!(store.root.walks.load(Ordering::Relaxed), walks);
+        assert!(!store.has_directory(&store.base().join("a")));
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn of_names_that_differ_only_in_case_every_spelling_leads_to_the_first() {
@@ -992,7 +1015,7 @@ mod tests {
         for endpoint in 0..4 {
             let store = Store::new(root.path(), Config::default()).unwrap();
             let walks = || store.root.walks.load(Ordering::Relaxed);
-            store.overtake_load(1);
+            store.overtake_load(if endpoint == 2 { 2 } else { 1 });
             assert_eq!(ask(&store, endpoint).await, Freshness::Unvouched);
             let overtaken = walks();
             assert_eq!(ask(&store, endpoint).await, Freshness::Vouched);
