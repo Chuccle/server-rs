@@ -100,11 +100,40 @@ impl Root {
     }
 
     pub(crate) fn open(&self, path: &Path) -> std::io::Result<std::fs::File> {
-        self.access(path, |relative| {
-            self.directory
-                .open(relative)
-                .map(cap_std::fs::File::into_std)
-        })
+        self.access(path, |relative| self.open_regular(relative))
+    }
+
+    /// Opening a FIFO waits for a writer, which would keep the thread for good.
+    #[cfg(unix)]
+    fn open_regular(&self, relative: &Path) -> std::io::Result<std::fs::File> {
+        use cap_std::fs::OpenOptionsExt as _;
+
+        let mut options = cap_std::fs::OpenOptions::new();
+        options.read(true);
+
+        let file = match self
+            .directory
+            .open_with(relative, options.clone().custom_flags(libc::O_NONBLOCK))
+        {
+            // Only a regular file can be leased, and its holder has to let go.
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                self.directory.open_with(relative, &options)?
+            }
+            opened => opened?,
+        };
+
+        if file.metadata()?.is_file() {
+            Ok(file.into_std())
+        } else {
+            Err(std::io::ErrorKind::NotFound.into())
+        }
+    }
+
+    #[cfg(not(unix))]
+    fn open_regular(&self, relative: &Path) -> std::io::Result<std::fs::File> {
+        self.directory
+            .open(relative)
+            .map(cap_std::fs::File::into_std)
     }
 
     pub(crate) fn open_dir(&self, path: &Path) -> std::io::Result<cap_std::fs::Dir> {
@@ -362,6 +391,25 @@ mod tests {
         };
         // Its path is resolved in between.
         assert_eq!(walks(escape), 3);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_fifo_is_refused_rather_than_waited_for() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(temp.path()).unwrap();
+        let fifo = base.join("fifo");
+        let name = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        // SAFETY: the name is a C string that outlives the call.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+
+        let (sent, opened) = std::sync::mpsc::channel();
+        std::thread::spawn(move || sent.send(Root::new(&base).unwrap().open(Path::new("fifo"))));
+
+        let opened = opened
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("it waits for a writer");
+        assert_eq!(opened.unwrap_err().kind(), std::io::ErrorKind::NotFound);
     }
 
     #[test]
