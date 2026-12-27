@@ -78,7 +78,8 @@ pub fn subtree(root: &DirNode, descendants: &[(u32, u32, Arc<DirNode>)]) -> Byte
 
     builder.finish(directory, None);
 
-    Bytes::copy_from_slice(builder.finished_data())
+    let (buffer, start) = builder.collapse();
+    Bytes::from(buffer).slice(start..)
 }
 
 type Descendants<'fbb> = flatbuffers::WIPOffset<
