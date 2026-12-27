@@ -28,9 +28,8 @@ cargo_common_metadata = "allow"
 must_use_candidate = "allow"
 
 [features]
-default = [ "stats" ]
+default = [ "logging" ]
 logging = ["dep:env_logger", "dep:dotenvy"]
-stats = ["logging"]
 
 [dependencies]
 axum = "0.8.9"
@@ -58,7 +57,7 @@ tokio = { version = "1.52.3", features = [
     "time",
 ] }
 notify = "9.0.0"
-moka = {  version = "0.12.15", features = ["future"] }
+quick_cache = "0.8.0"
 # Already in the tree via axum/hyper; subtree listings look up a batch of
 # directories at once, and a streamed file is a stream of its chunks.
 futures-util = { version = "0.3.34", default-features = false, features = ["alloc"] }

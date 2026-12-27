@@ -72,11 +72,10 @@ fn mark(response: &mut axum::response::Response, freshness: utils::cache::Freshn
     }
 }
 
-/// Handlers own nothing but the cache tier and the counters; everything a
-/// request needs is reachable through [`utils::cache::Store`].
+/// Handlers own nothing but the cache tier; everything a request needs is
+/// reachable through [`utils::cache::Store`].
 pub struct AppState {
     pub store: utils::cache::Store,
-    pub cache_stats: utils::stats::Cache,
 }
 
 impl AppState {
@@ -86,7 +85,6 @@ impl AppState {
     pub fn new(base_path: &std::path::Path, config: utils::cache::Config) -> std::io::Result<Self> {
         Ok(Self {
             store: utils::cache::Store::new(base_path, config)?,
-            cache_stats: utils::stats::Cache::new(),
         })
     }
 }
@@ -103,8 +101,7 @@ pub async fn get_dir_entry_info_handler(
     let path = extract_path(&uri)?;
     log::debug!("[FILE INFO] Handling request for: {path}");
 
-    let (encoded, origin, freshness) = data.store.entry_metadata(&path).await?;
-    data.cache_stats.record(origin);
+    let (encoded, freshness) = data.store.entry_metadata(&path).await?;
 
     Ok(answer(encoded, freshness))
 }
@@ -140,12 +137,11 @@ pub async fn get_dir_info_handler(
 
     let budget = subtree_budget(&uri);
 
-    let (encoded, origin, freshness) = if budget == 0 {
+    let (encoded, freshness) = if budget == 0 {
         data.store.directory_listing(&path).await?
     } else {
         data.store.directory_subtree(&path, budget).await?
     };
-    data.cache_stats.record(origin);
 
     Ok(answer(encoded, freshness))
 }
@@ -191,8 +187,7 @@ pub async fn get_file_handler(
     let path = extract_path(request.uri())?.into_owned();
     log::debug!("[FILE READ] Handling request for: {path}");
 
-    let (canonical, content, origin, freshness) = data.store.file_content(&path).await?;
-    data.cache_stats.record(origin);
+    let (content, freshness) = data.store.file_content(&path).await?;
 
     let mut response = match content {
         // Answered entirely from memory: no open, no read, no page-cache round
@@ -202,9 +197,9 @@ pub async fn get_file_handler(
         }
 
         // Streams the handle opened beneath the export root. Reopening the
-        // cached canonical pathname here would reintroduce traversal races.
-        utils::cache::Served::Streamed(file) => {
-            utils::http::streamed_response(file, &canonical, request.method(), request.headers())?
+        // path here would reintroduce traversal races.
+        utils::cache::Served::Streamed(file, path) => {
+            utils::http::streamed_response(file, &path, request.method(), request.headers())?
         }
     };
 
@@ -249,9 +244,6 @@ pub async fn run() -> std::io::Result<()> {
 
     let port = parse_port(std::env::var_os("PORT").as_deref())?;
     let state = std::sync::Arc::new(AppState::new(&base, utils::cache::Config::default())?);
-
-    #[cfg(feature = "stats")]
-    start_cache_statistics_logger(state.clone());
 
     start_fs_watcher(state.clone());
 
@@ -343,10 +335,14 @@ const KEPT_FOR: std::time::Duration = std::time::Duration::from_mins(1);
 const UNWATCHED_KEPT_FOR: std::time::Duration = std::time::Duration::from_secs(4);
 
 /// Drops everything `every` so often, and has every client do the same.
-async fn expire(state: &AppState, every: std::time::Duration) {
+async fn expire(state: &std::sync::Arc<AppState>, every: std::time::Duration) {
     loop {
         tokio::time::sleep(every).await;
-        state.store.expire();
+        let state = state.clone();
+
+        if let Err(e) = tokio::task::spawn_blocking(move || state.store.expire()).await {
+            log::error!("Failed to drop what is cached: {e:?}");
+        }
     }
 }
 
@@ -499,38 +495,6 @@ async fn with_watcher<W: notify::Watcher + Send + 'static>(
         .unwrap_or_else(|e| Err(notify::Error::generic(&e.to_string())))
 }
 
-#[cfg(feature = "stats")]
-fn start_cache_statistics_logger(state: std::sync::Arc<AppState>) {
-    tokio::spawn(async move {
-        const STATS_LOG_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
-        let mut interval = tokio::time::interval(STATS_LOG_INTERVAL);
-
-        // Skip the first tick that completes immediately
-        interval.tick().await;
-
-        loop {
-            interval.tick().await;
-
-            let (hits, misses) = state.cache_stats.get();
-            let total = hits + misses;
-
-            if total == 0 {
-                log::info!("Cache Statistics: No data yet (Hits=0, Misses=0)");
-                continue;
-            }
-
-            // Calculate hit rate using integer arithmetic to avoid precision loss
-            // This gives us percentage with 2 decimal places (e.g., 9534 = 95.34%)
-            let hit_rate_basis_points = hits.saturating_mul(10_000) / total;
-            let whole_percent = hit_rate_basis_points / 100;
-            let fractional_percent = hit_rate_basis_points % 100;
-
-            log::info!(
-                "Cache Statistics: Hits={hits}, Misses={misses}, Hit Rate={whole_percent}.{fractional_percent:02}%, Total={total}"
-            );
-        }
-    });
-}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -562,7 +526,7 @@ mod tests {
         std::os::windows::fs::symlink_file(target, link).unwrap();
     }
 
-    // Warm resolution must never authorise a later open through a replaced
+    // A path answered before must never authorise a later open through a replaced
     // ancestor. Exercise the router and collect the body: checking only a
     // canonicalisation helper would miss ServeFile's second pathname open.
     #[tokio::test]
@@ -629,8 +593,8 @@ mod tests {
         }
     }
 
-    // Metadata can warm a resolution without loading content or the child's
-    // own listing. Both subsequent cache loaders must use the root boundary.
+    // A path's metadata can be answered without loading its content or its own
+    // listing. Both subsequent cache loaders must use the root boundary.
     #[tokio::test]
     async fn warm_metadata_paths_confine_resident_and_directory_loaders() {
         let root = tempfile::tempdir().unwrap();
@@ -1073,8 +1037,15 @@ mod tests {
         let path = root.path().join("file.txt");
         fs::write(&path, b"inside").unwrap();
         fs::write(outside.path().join("file.txt"), b"outside secret").unwrap();
-        let state = AppState::new(root.path(), utils::cache::Config::default()).unwrap();
-        let file = state.store.open_file(&path).await.unwrap();
+        let config = utils::cache::Config {
+            max_resident_file_bytes: 0,
+            ..utils::cache::Config::default()
+        };
+        let state = AppState::new(root.path(), config).unwrap();
+        let (served, _) = state.store.file_content("file.txt").await.unwrap();
+        let utils::cache::Served::Streamed(file, _) = served else {
+            panic!("held a file over the limit");
+        };
         fs::rename(&path, root.path().join("old.txt")).unwrap();
         link_file(&outside.path().join("file.txt"), &path);
         let response = utils::http::streamed_response(
@@ -1281,15 +1252,7 @@ mod tests {
             .write_all(b"nested content")
             .unwrap();
 
-        // Long enough that nothing expires mid-test: tests that care about
-        // eviction set their own TTL via `setup_test_env_with_cache_config`.
-        state_with_config(
-            base_dir,
-            utils::cache::Config {
-                time_to_live: std::time::Duration::from_mins(2),
-                ..utils::cache::Config::default()
-            },
-        )
+        state_with_config(base_dir, utils::cache::Config::default())
     }
 
     fn state_with_config(
@@ -1299,8 +1262,8 @@ mod tests {
         Arc::new(AppState::new(base_dir, config).unwrap())
     }
 
-    /// The canonical form of a path under the served root - which is what the
-    /// cache is keyed by, so it is what probes have to be asked about.
+    /// The canonical form of a path under the served root - which is what
+    /// events name, and what the store turns into its key.
     fn canonical(state: &AppState, relative: &str) -> std::path::PathBuf {
         if relative.is_empty() {
             state.store.base().to_path_buf()
@@ -1446,12 +1409,6 @@ mod tests {
             }
 
             futures::future::join_all(handles).await;
-
-            #[cfg(feature = "stats")]
-            {
-                let (hits, misses) = state.cache_stats.get();
-                assert!(hits + misses > 0);
-            }
         }
     }
 
@@ -1826,8 +1783,7 @@ mod tests {
             for warm in ["", "other_test_dir"] {
                 state.store.directory_listing(warm).await.unwrap();
             }
-            // The first load is of its name.
-            state.store.overtake_load(2);
+            state.store.overtake_load(1);
 
             let resp = subtree_of(&state, "").await;
             assert!(!no_store(&resp));
@@ -2229,210 +2185,11 @@ mod tests {
         use std::time::{Duration, Instant};
         use tokio::time::timeout;
 
-        // Helper to create cache with specific TTL for testing
-        fn setup_test_env_with_cache_config(
-            base_dir: &std::path::Path,
-            ttl_secs: u64,
-        ) -> Arc<AppState> {
-            // Create test files
-            fs::create_dir(base_dir.join("test_dir")).unwrap();
-            File::create(base_dir.join("test_file.txt"))
-                .unwrap()
-                .write_all(b"test content")
-                .unwrap();
-            File::create(base_dir.join("test_dir/file_in_dir.txt"))
-                .unwrap()
-                .write_all(b"nested content")
-                .unwrap();
-
-            state_with_config(
-                base_dir,
-                utils::cache::Config {
-                    time_to_live: Duration::from_secs(ttl_secs),
-                    ..utils::cache::Config::default()
-                },
-            )
-        }
-
-        #[cfg(feature = "stats")]
-        #[tokio::test]
-        async fn test_cache_hit_miss_behavior() {
-            let temp = tempfile::tempdir().unwrap();
-            let temp_dir = temp.path();
-            let state = setup_test_env_with_cache_config(temp_dir, 30);
-
-            let mut app = Router::new()
-                .route("/get_dir_info", axum::routing::get(get_dir_info_handler))
-                .with_state(state.clone());
-
-            // Verify initial state
-            assert_eq!(state.cache_stats.get(), (0, 0));
-
-            // First request - should be a cache miss
-            let req = Request::builder()
-                .uri("/get_dir_info?path=test_dir")
-                .method("GET")
-                .body(Body::empty())
-                .unwrap();
-            let resp = app.call(req).await.unwrap();
-            assert_eq!(resp.status(), http::StatusCode::OK);
-
-            let (hits, misses) = state.cache_stats.get();
-            assert_eq!(hits, 0);
-            assert_eq!(misses, 1);
-
-            // Second request - should be a cache hit
-            let req = Request::builder()
-                .uri("/get_dir_info?path=test_dir")
-                .method("GET")
-                .body(Body::empty())
-                .unwrap();
-            let resp = app.call(req).await.unwrap();
-            assert_eq!(resp.status(), http::StatusCode::OK);
-
-            let (hits, misses) = state.cache_stats.get();
-            assert_eq!(hits, 1);
-            assert_eq!(misses, 1);
-
-            // Third request - should be another cache hit
-            let req = Request::builder()
-                .uri("/get_dir_info?path=test_dir")
-                .method("GET")
-                .body(Body::empty())
-                .unwrap();
-            let resp = app.call(req).await.unwrap();
-            assert_eq!(resp.status(), http::StatusCode::OK);
-
-            let (hits, misses) = state.cache_stats.get();
-            assert_eq!(hits, 2);
-            assert_eq!(misses, 1);
-        }
-
-        #[cfg(feature = "stats")]
-        #[tokio::test]
-        async fn test_cache_different_paths() {
-            let temp = tempfile::tempdir().unwrap();
-            let temp_dir = temp.path();
-            let state = setup_test_env_with_cache_config(temp_dir, 30);
-
-            // Create additional directories
-            fs::create_dir(temp_dir.join("dir1")).unwrap();
-            fs::create_dir(temp_dir.join("dir2")).unwrap();
-
-            let mut app = Router::new()
-                .route("/get_dir_info", axum::routing::get(get_dir_info_handler))
-                .with_state(state.clone());
-
-            // Request different paths - each should be a cache miss initially
-            for (i, path) in ["test_dir", "dir1", "dir2"].iter().enumerate() {
-                let req = Request::builder()
-                    .uri(format!("/get_dir_info?path={path}"))
-                    .method("GET")
-                    .body(Body::empty())
-                    .unwrap();
-                let resp = app.call(req).await.unwrap();
-                assert_eq!(resp.status(), http::StatusCode::OK);
-
-                let (hits, misses) = state.cache_stats.get();
-                assert_eq!(hits, 0);
-                assert_eq!(misses, (i + 1) as u64);
-            }
-
-            // Request same paths again - should be cache hits
-            for (i, path) in ["test_dir", "dir1", "dir2"].iter().enumerate() {
-                let req = Request::builder()
-                    .uri(format!("/get_dir_info?path={path}"))
-                    .method("GET")
-                    .body(Body::empty())
-                    .unwrap();
-                let resp = app.call(req).await.unwrap();
-                assert_eq!(resp.status(), http::StatusCode::OK);
-
-                let (hits, misses) = state.cache_stats.get();
-                assert_eq!(hits, (i + 1) as u64);
-                assert_eq!(misses, 3);
-            }
-        }
-
-        #[cfg(feature = "stats")]
-        #[tokio::test]
-        async fn test_file_cache() {
-            let temp = tempfile::tempdir().unwrap();
-            let temp_dir = temp.path();
-            let state = setup_test_env_with_cache_config(temp_dir, 30);
-
-            let file_a = String::from("a.txt");
-            let file_b = String::from("b.txt");
-
-            // Create additional directories
-            File::create(temp_dir.join(&file_a))
-                .unwrap()
-                .write_all(b"stuff")
-                .unwrap();
-            File::create(temp_dir.join(&file_b))
-                .unwrap()
-                .write_all(b"stuff")
-                .unwrap();
-
-            let mut app = Router::new()
-                .route(
-                    "/get_dir_entry_info",
-                    axum::routing::get(get_dir_entry_info_handler),
-                )
-                .with_state(state.clone());
-
-            let mut expected_misses = 0;
-
-            // Request different paths - each should be a cache miss initially
-            for path in &[&file_a, &file_b] {
-                let req = Request::builder()
-                    .uri(format!("/get_dir_entry_info?path={path}"))
-                    .method("GET")
-                    .body(Body::empty())
-                    .unwrap();
-                let resp = app.call(req).await.unwrap();
-                assert_eq!(resp.status(), http::StatusCode::OK);
-
-                let (hits, misses) = state.cache_stats.get();
-                assert_eq!(hits, 0);
-
-                expected_misses += 1;
-
-                assert_eq!(misses, expected_misses);
-            }
-
-            // Request same paths again - should be cache hits
-            for (i, path) in [file_a, file_b].iter().enumerate() {
-                let req = Request::builder()
-                    .uri(format!("/get_dir_entry_info?path={path}"))
-                    .method("GET")
-                    .body(Body::empty())
-                    .unwrap();
-                let resp = app.call(req).await.unwrap();
-                assert_eq!(resp.status(), http::StatusCode::OK);
-
-                let (hits, misses) = state.cache_stats.get();
-                assert_eq!(hits, (i + 1) as u64);
-                assert_eq!(misses, expected_misses);
-            }
-        }
-
-        // There is no test here for TTL/TTI *expiry* itself: `moka` reads
-        // `std::time::Instant::now()` internally rather than going through
-        // `tokio::time`, so `tokio::time::pause`/`advance` cannot move its
-        // clock, and the only way to observe real expiry would be a real
-        // sleep. Expiry is `moka`'s contract, verified by its own test suite
-        // against its own mockable clock - not observable, deterministically,
-        // from outside the crate. What we own, and can and do assert
-        // instantly, is that our `Config` is actually wired into every cache
-        // tier `Store` builds: see
-        // `utils::cache::tests::configured_durations_reach_every_cache_tier`.
-
         #[tokio::test]
         async fn test_concurrent_cache_access_stress() {
             let temp = tempfile::tempdir().unwrap();
             let temp_dir = temp.path();
-            let state = setup_test_env_with_cache_config(temp_dir, 30);
+            let state = setup_test_env(temp_dir);
 
             let app = Arc::new(
                 Router::new()
@@ -2501,23 +2258,13 @@ mod tests {
                 errors < successful_requests / 10,
                 "Error rate should be low"
             );
-
-            #[cfg(feature = "stats")]
-            {
-                let (hits, misses) = state.cache_stats.get();
-                assert!(hits + misses > 0, "Should have cache activity");
-                assert!(
-                    hits > misses,
-                    "Should have more hits than misses due to concurrency"
-                );
-            }
         }
 
         #[tokio::test]
         async fn test_cache_invalidation_manual() {
             let temp = tempfile::tempdir().unwrap();
             let temp_dir = temp.path();
-            let state = setup_test_env_with_cache_config(temp_dir, 30);
+            let state = setup_test_env(temp_dir);
 
             let path = canonical(&state, "test_dir");
 
@@ -2538,7 +2285,7 @@ mod tests {
             assert!(state.store.has_directory(&path));
 
             // Manually invalidate
-            state.store.invalidate_directory(&path).await;
+            state.store.invalidate_directory(&path);
 
             // Verify entry is gone
             assert!(!state.store.has_directory(&path));
@@ -2548,13 +2295,13 @@ mod tests {
         async fn test_cache_invalidation_after_file_modification() {
             let temp = tempfile::tempdir().unwrap();
             let temp_dir = temp.path();
-            let state = setup_test_env_with_cache_config(temp_dir, 30);
+            let state = setup_test_env(temp_dir);
 
             let file_path = temp_dir.join("modifiable.txt");
             File::create(&file_path).unwrap().write_all(b"v1").unwrap();
 
-            // Caches are keyed by canonical path, so invalidation has to be
-            // asked for in the same terms.
+            // Events name canonical paths, so invalidation has to be asked
+            // for in the same terms.
             let cache_key = canonical(&state, "modifiable.txt");
 
             let mut app = Router::new()
@@ -2588,7 +2335,7 @@ mod tests {
                 .unwrap();
 
             // Invalidate cache to simulate file watcher behavior
-            state.store.invalidate_content(&cache_key).await;
+            state.store.invalidate_content(&cache_key);
 
             // Verify cache entry is gone
             assert!(!state.store.has_directory(state.store.base()));
@@ -2611,7 +2358,7 @@ mod tests {
         async fn test_cache_performance_improvement() {
             let temp = tempfile::tempdir().unwrap();
             let temp_dir = temp.path();
-            let state = setup_test_env_with_cache_config(temp_dir, 30);
+            let state = setup_test_env(temp_dir);
 
             // Create a directory with many files to make operations slower
             let large_dir = temp_dir.join("large_dir");
@@ -2660,7 +2407,7 @@ mod tests {
         async fn test_cache_consistency_across_requests() {
             let temp = tempfile::tempdir().unwrap();
             let temp_dir = temp.path();
-            let state = setup_test_env_with_cache_config(temp_dir, 30);
+            let state = setup_test_env(temp_dir);
 
             let app = Router::new()
                 .route("/get_dir_info", axum::routing::get(get_dir_info_handler))
@@ -2689,66 +2436,6 @@ mod tests {
                     "Response {i} differs from first response"
                 );
             }
-        }
-
-        #[cfg(feature = "stats")]
-        #[tokio::test]
-        async fn test_cache_stats_accuracy() {
-            let temp = tempfile::tempdir().unwrap();
-            let temp_dir = temp.path();
-            let state = setup_test_env_with_cache_config(temp_dir, 30);
-
-            // Create multiple test directories
-            for i in 1..=3 {
-                fs::create_dir(temp_dir.join(format!("stats_test_{i}"))).unwrap();
-            }
-
-            let app = Router::new()
-                .route("/get_dir_info", axum::routing::get(get_dir_info_handler))
-                .with_state(state.clone());
-
-            // Make requests in a predictable pattern
-            let test_pattern = [
-                ("stats_test_1", false), // miss
-                ("stats_test_2", false), // miss
-                ("stats_test_1", true),  // hit
-                ("stats_test_3", false), // miss
-                ("stats_test_2", true),  // hit
-                ("stats_test_1", true),  // hit
-            ];
-
-            for (i, (path, expected_hit)) in test_pattern.iter().enumerate() {
-                let req = Request::builder()
-                    .uri(format!("/get_dir_info?path={path}"))
-                    .method("GET")
-                    .body(Body::empty())
-                    .unwrap();
-                let resp = app.clone().oneshot(req).await.unwrap();
-                assert_eq!(resp.status(), http::StatusCode::OK);
-
-                let (hits, misses) = state.cache_stats.get();
-                if *expected_hit {
-                    assert!(
-                        hits > 0,
-                        "Expected cache hit for request {} ({path}), but hits = {hits}",
-                        i + 1
-                    );
-                }
-
-                // Total operations should match request count
-                assert_eq!(
-                    hits + misses,
-                    (i + 1) as u64,
-                    "Total cache operations should equal request count at step {}",
-                    i + 1
-                );
-            }
-
-            // Final verification
-            let (final_hits, final_misses) = state.cache_stats.get();
-            assert_eq!(final_hits, 3, "Should have exactly 3 cache hits");
-            assert_eq!(final_misses, 3, "Should have exactly 3 cache misses");
-            assert_eq!(final_hits + final_misses, test_pattern.len() as u64);
         }
     }
     mod security {
@@ -3404,7 +3091,8 @@ mod tests {
             let state = setup_test_env(temp.path());
             let root = primed(&state, "").await;
 
-            let (target, content, _, _) = state.store.file_content("test_file.txt").await.unwrap();
+            let target = canonical(&state, "test_file.txt");
+            let (content, _) = state.store.file_content("test_file.txt").await.unwrap();
             assert!(matches!(content, utils::cache::Served::Resident(_)));
             assert!(state.store.has_content(&target));
 
@@ -3431,7 +3119,8 @@ mod tests {
             let state = setup_test_env(temp.path());
             let root = primed(&state, "").await;
 
-            let (target, _, _, _) = state.store.file_content("test_file.txt").await.unwrap();
+            let target = canonical(&state, "test_file.txt");
+            state.store.file_content("test_file.txt").await.unwrap();
 
             let events = [event(
                 EventKind::Modify(ModifyKind::Metadata(MetadataKind::Any)),
@@ -3450,7 +3139,8 @@ mod tests {
             let state = setup_test_env(temp.path());
             let root = primed(&state, "").await;
 
-            let (target, _, _, _) = state.store.file_content("test_file.txt").await.unwrap();
+            let target = canonical(&state, "test_file.txt");
+            state.store.file_content("test_file.txt").await.unwrap();
             assert!(state.store.has_content(&target));
 
             let events = [event(EventKind::Remove(RemoveKind::File), &[&target])];
@@ -3475,7 +3165,8 @@ mod tests {
             ];
             let mut cached_paths = Vec::new();
             for file in files {
-                let (path, _, _, _) = state.store.file_content(file).await.unwrap();
+                state.store.file_content(file).await.unwrap();
+                let path = canonical(&state, file);
                 assert!(state.store.has_content(&path));
                 cached_paths.push(path);
             }
@@ -3543,7 +3234,7 @@ mod tests {
         // Replacing a symlink changes what every path through it resolves to,
         // though none of those paths ends under the symlink.
         #[tokio::test]
-        async fn retargeting_a_symlink_drops_resolutions_through_it() {
+        async fn retargeting_a_symlink_shows_through_it() {
             let temp = tempfile::tempdir().unwrap();
             let state = setup_test_env(temp.path());
             for (directory, contents) in [("a", "first"), ("b", "second")] {
@@ -3597,7 +3288,8 @@ mod tests {
 
             let root = primed(&state, "").await;
             let sub_dir = primed(&state, "test_dir").await;
-            let (target, _, _, _) = state.store.file_content("test_file.txt").await.unwrap();
+            let target = canonical(&state, "test_file.txt");
+            state.store.file_content("test_file.txt").await.unwrap();
 
             let mut rescan = Event::new(EventKind::Other);
             rescan = rescan.set_flag(Flag::Rescan);
@@ -3613,7 +3305,6 @@ mod tests {
 
             utils::cache::handle_fs_events(&events, &state.store).await;
 
-            assert!(!state.store.has_resolution("test_dir"));
             assert!(!state.store.has_directory(&root));
             assert!(!state.store.has_directory(&sub_dir));
             assert!(!state.store.has_content(&target));
@@ -4021,9 +3712,9 @@ mod tests {
         const SLACK: std::time::Duration = std::time::Duration::from_millis(100);
 
         async fn content(state: &AppState, path: &str) -> bytes::Bytes {
-            match state.store.file_content(path).await.unwrap().1 {
+            match state.store.file_content(path).await.unwrap().0 {
                 utils::cache::Served::Resident(node) => node.data.clone(),
-                utils::cache::Served::Streamed(_) => unreachable!(),
+                utils::cache::Served::Streamed(..) => unreachable!(),
             }
         }
 
@@ -4473,13 +4164,13 @@ mod tests {
         #[tokio::test]
         async fn a_load_overtaken_by_a_generation_is_served_once_and_not_kept() {
             // Were it cached, read before the change and too late for its
-            // invalidation, it would be served as current until its TTL, and a
-            // client that had already applied the change would keep it for good.
+            // invalidation, it would be served as current until
+            // everything is next dropped, and a client that had already applied
+            // the change would keep it for good.
             let (_temp, state) = live(utils::cache::Config::default());
             let directory = canonical(&state, "test_dir");
 
-            // The first load is of its name.
-            state.store.overtake_load(2);
+            state.store.overtake_load(1);
 
             let response = get(&state, "/get_dir_info?path=test_dir").await;
             assert_eq!(response.status(), http::StatusCode::OK);
@@ -4493,7 +4184,7 @@ mod tests {
 
         #[tokio::test]
         async fn a_vouched_entry_outlives_a_generation_that_did_not_touch_it() {
-            // The stamp must not cost the cache its point: only a load a
+            // Distrust must not cost the cache its point: only a load a
             // generation overtook is distrusted, not every entry older than
             // the newest generation.
             let (_temp, state) = live(utils::cache::Config::default());

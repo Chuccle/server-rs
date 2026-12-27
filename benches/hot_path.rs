@@ -94,6 +94,7 @@ fn bench_encode_entry(c: &mut Criterion) {
         modified: 133_000_000_000_000_001,
         accessed: 133_000_000_000_000_002,
         is_dir: false,
+        is_link: false,
     };
 
     c.bench_function("flat/entry", |b| {

@@ -126,6 +126,7 @@ pub(crate) mod directory {
                 modified: ticks(info.LastWriteTime),
                 accessed: ticks(info.LastAccessTime),
                 is_dir: info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0 && !surrogate,
+                is_link: surrogate,
             },
         ))
     }

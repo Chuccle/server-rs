@@ -2,9 +2,8 @@
 //!
 //! Normalisation is purely lexical: no syscalls, and no heap traffic at all
 //! when the request is already in canonical form (the overwhelmingly common
-//! case). The resulting key is what the resolution cache is keyed on, which is
-//! what lets a warm request reach its payload without ever calling
-//! `canonicalize`.
+//! case). The resulting key is what the caches are keyed on, which is what lets
+//! a warm request reach its payload without ever calling `canonicalize`.
 
 use crate::error::AppError;
 use std::borrow::Cow;
@@ -31,21 +30,37 @@ impl Root {
         })
     }
 
-    fn relative<'a>(&self, path: &'a Path) -> std::io::Result<&'a Path> {
-        let relative = path
-            .strip_prefix(&self.base)
-            .map_err(|_| std::io::Error::from(std::io::ErrorKind::PermissionDenied))?;
-        Ok(if relative.as_os_str().is_empty() {
-            Path::new(".")
+    /// The canonical path of `path`, both below the root.
+    ///
+    /// `canonicalize` resolves symlinks, junctions and 8.3 aliases to select an
+    /// in-root spelling. Hardlinks do not redirect a pathname. The containment
+    /// check here is not what enforces it: every access does so again.
+    ///
+    /// # Errors
+    ///
+    /// [`AppError::PathTraversal`] if it leaves the root, plus the usual I/O
+    /// mappings if it cannot be resolved at all.
+    pub(crate) fn resolve(&self, path: &Path) -> Result<PathBuf, AppError> {
+        #[cfg(test)]
+        self.walks
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+
+        let canonical = if path.as_os_str().is_empty() {
+            std::fs::canonicalize(&self.base)
         } else {
-            relative
-        })
+            std::fs::canonicalize(self.base.join(path))
+        }?;
+
+        canonical
+            .strip_prefix(&self.base)
+            .map(Path::to_path_buf)
+            .map_err(|_| AppError::PathTraversal)
     }
 
-    /// cap-std rejects absolute symlinks. A warm name may now contain one
-    /// pointing inside the root, so retry once using its current canonical
-    /// spelling. The retry still accesses through the capability, never an
-    /// ambient open of the newly canonicalised pathname.
+    /// cap-std rejects absolute symlinks. A name may contain one pointing inside
+    /// the root, so retry once using its current canonical spelling. The retry
+    /// still accesses through the capability, never an ambient open of the
+    /// newly canonicalised pathname.
     ///
     /// cap-std refuses an escape with an error of its own, which carries no
     /// OS code; one that does is the filesystem denying access, which a second
@@ -55,25 +70,28 @@ impl Root {
         path: &Path,
         operation: impl Fn(&Path) -> std::io::Result<T>,
     ) -> std::io::Result<T> {
-        let result = self.walk(path, &operation);
+        let walk = |path: &Path| {
+            #[cfg(test)]
+            self.walks
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+
+            operation(if path.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                path
+            })
+        };
+
+        let result = walk(path);
+
         if result.as_ref().is_err_and(|error| {
             error.kind() == std::io::ErrorKind::PermissionDenied && error.raw_os_error().is_none()
-        }) {
-            let canonical = std::fs::canonicalize(path)?;
-            return self.walk(&canonical, &operation);
+        }) && let Ok(canonical) = self.resolve(path)
+        {
+            return walk(&canonical);
         }
-        result
-    }
 
-    fn walk<T>(
-        &self,
-        path: &Path,
-        operation: impl Fn(&Path) -> std::io::Result<T>,
-    ) -> std::io::Result<T> {
-        #[cfg(test)]
-        self.walks
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        operation(self.relative(path)?)
+        result
     }
 
     pub(crate) fn open(&self, path: &Path) -> std::io::Result<std::fs::File> {
@@ -195,35 +213,6 @@ fn check_segment(segment: &str) -> Result<(), AppError> {
     Ok(())
 }
 
-/// Turn a normalised key into an absolute path proven to live under `base`.
-///
-/// `canonicalize` resolves symlinks, junctions and 8.3 aliases to select an
-/// in-root spelling. Hardlinks do not redirect a pathname. Cached resolutions
-/// save this work; [`Root`] enforces containment again at each actual access.
-///
-/// `base` must already be canonical; [`crate::utils::cache::Store::new`]
-/// guarantees it.
-///
-/// # Errors
-///
-/// [`AppError::PathTraversal`] if the resolved path leaves `base`, plus the
-/// usual I/O mappings if it cannot be resolved at all.
-pub fn resolve_blocking(base: &Path, key: &str) -> Result<PathBuf, AppError> {
-    let target = if key.is_empty() {
-        base.to_path_buf()
-    } else {
-        base.join(key)
-    };
-
-    let canonical = std::fs::canonicalize(target)?;
-
-    if canonical.starts_with(base) {
-        Ok(canonical)
-    } else {
-        Err(AppError::PathTraversal)
-    }
-}
-
 /// The request key that names `path`.
 ///
 /// Relative to `base`, segments joined by `/`, the empty string for `base`
@@ -248,21 +237,21 @@ pub fn key_of(base: &Path, path: &Path) -> Option<String> {
     Some(key)
 }
 
-/// Whether `canonical` is `key` spelled under `base`.
+/// Whether `canonical` is `path` itself.
 ///
 /// False when resolving went through a symlink. On Windows, where the
 /// filesystem is case-insensitive and canonicalisation restores the on-disk
-/// case, a key that differs only by ASCII case still spells it; a non-ASCII
-/// case difference counts as an alias, which only costs the client a cache
-/// entry.
-pub fn spells(base: &Path, canonical: &Path, key: &str) -> bool {
-    key_of(base, canonical).is_some_and(|spelled| {
-        if cfg!(windows) {
-            spelled.eq_ignore_ascii_case(key)
-        } else {
-            spelled == key
-        }
-    })
+/// case, a path that differs only by ASCII case still is; a non-ASCII case
+/// difference counts as an alias, which only costs the client a cache entry.
+pub fn spells(canonical: &Path, path: &Path) -> bool {
+    canonical == path
+        || cfg!(windows)
+            // Collected, so that both have the same separators.
+            && path
+                .components()
+                .collect::<PathBuf>()
+                .as_os_str()
+                .eq_ignore_ascii_case(canonical)
 }
 
 #[cfg(test)]
@@ -342,7 +331,7 @@ mod tests {
         let base = std::fs::canonicalize(temp.path()).unwrap();
         std::fs::write(base.join("file"), b"x").unwrap();
         let root = Root::new(&base).unwrap();
-        let result = root.access(&base.join("file"), |_| Err::<(), _>(error()));
+        let result = root.access(Path::new("file"), |_| Err::<(), _>(error()));
         assert_eq!(
             result.unwrap_err().kind(),
             std::io::ErrorKind::PermissionDenied
@@ -366,7 +355,8 @@ mod tests {
                 "a path led outside of the filesystem",
             )
         };
-        assert_eq!(walks(escape), 2);
+        // Its path is resolved in between.
+        assert_eq!(walks(escape), 3);
     }
 
     #[test]

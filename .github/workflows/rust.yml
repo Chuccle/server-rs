@@ -14,7 +14,7 @@ jobs:
 
     strategy:
       matrix:
-        feature: [ "no-default-features", "logging", "stats" ]
+        feature: [ "no-default-features", "logging" ]
 
     steps:
     - name: Detect if Dependabot
@@ -74,10 +74,6 @@ jobs:
         else
           cargo test --features ${{ matrix.feature }} --verbose
         fi
-
-    - name: Every order of two requests or two changes
-      if: matrix.feature == 'stats'
-      run: cargo test --release --lib -- --ignored --nocapture
 
     - name: Clippy ${{ github.repository }}
       run: |

@@ -1,8 +1,6 @@
 //! The one error type every layer of the server speaks.
 //!
-//! It deliberately carries no payload. `moka`'s single-flight loaders hand
-//! every waiter an `Arc<E>` when a coalesced load fails, so keeping this `Copy`
-//! lets each waiter take the value out for free instead of cloning boxed state.
+//! It deliberately carries no payload.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum AppError {
