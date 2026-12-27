@@ -43,7 +43,7 @@ fn bench_child_lookup(c: &mut Criterion) {
         let temp = populated_dir(entries);
         let node = cache::DirNode::scan(&open(temp.path())).expect("scan");
 
-        let hit = format!("entry_{:05}.dat", entries / 2);
+        let hit = format!("entry_{:05}.dat", entries / 3);
         let miss = "entry_99999.dat";
 
         group.bench_with_input(BenchmarkId::new("hit", entries), &hit, |b, name| {
