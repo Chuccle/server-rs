@@ -1774,6 +1774,111 @@ mod tests {
             );
         }
 
+        // The driver opens an entry by the size and kind its listing gave.
+        #[tokio::test]
+        async fn a_listing_gives_what_a_symlink_leads_to() {
+            let temp = tempfile::tempdir().unwrap();
+            let outside = tempfile::tempdir().unwrap();
+            let state = setup_test_env(temp.path());
+            let links = temp.path().join("links");
+            fs::create_dir(&links).unwrap();
+            fs::write(links.join("plain"), b"x").unwrap();
+            link_file(&temp.path().join("test_file.txt"), &links.join("absolute"));
+            link_file(
+                &std::path::Path::new("..").join("test_file.txt"),
+                &links.join("relative"),
+            );
+            link_file(std::path::Path::new("plain"), &links.join("beside"));
+            link_dir(&temp.path().join("test_dir"), &links.join("folder"));
+            link_dir(outside.path(), &links.join("escaping"));
+            link_file(std::path::Path::new("absent"), &links.join("dangling"));
+
+            let sizes = |bytes: &[u8]| {
+                let listing = flatbuffers::root::<Directory>(bytes).unwrap();
+                let folders = listing.subdirectories().unwrap();
+                let folders = folders.iter().map(|entry| entry.name().unwrap().to_owned());
+                let files = listing.files().unwrap();
+                let files = files
+                    .iter()
+                    .filter(|entry| !["dangling", "escaping"].contains(&entry.name().unwrap()))
+                    .map(|entry| (entry.name().unwrap().to_owned(), entry.size()));
+
+                (
+                    folders.collect::<Vec<_>>(),
+                    files.collect::<std::collections::BTreeMap<_, _>>(),
+                )
+            };
+            let expected = |size| {
+                (
+                    vec!["folder".to_owned()],
+                    [
+                        ("absolute", size),
+                        ("beside", 1),
+                        ("plain", 1),
+                        ("relative", size),
+                    ]
+                    .map(|(name, size)| (name.to_owned(), size))
+                    .into(),
+                )
+            };
+
+            for size in [12, 3] {
+                fs::write(temp.path().join("test_file.txt"), vec![b'x'; size]).unwrap();
+
+                // Nothing the listing is made of changed with the target, so
+                // no client may keep it.
+                for uri in ["path=links", "path=links&subtree=64"] {
+                    let app = build_router(state.clone());
+                    let request = Request::builder()
+                        .uri(format!("/get_dir_info?{uri}"))
+                        .body(Body::empty())
+                        .unwrap();
+                    let resp = app.oneshot(request).await.unwrap();
+                    assert_eq!(resp.status(), http::StatusCode::OK);
+                    assert!(no_store(&resp), "{uri}");
+
+                    let bytes = resp.collect().await.unwrap().to_bytes();
+                    assert_eq!(sizes(&bytes), expected(size as u64), "{uri}");
+                    let listing = flatbuffers::root::<Directory>(&bytes).unwrap();
+                    assert!(
+                        listing
+                            .descendants()
+                            .is_none_or(|beneath| beneath.is_empty())
+                    );
+                }
+            }
+
+            // What is beside them is still answered from the cached listing.
+            assert!(state.store.has_directory(&canonical(&state, "links")));
+            let (_, freshness) = state.store.entry_metadata("links/plain").await.unwrap();
+            assert_eq!(freshness, utils::cache::Freshness::Vouched);
+            let (_, freshness) = state.store.entry_metadata("links/beside").await.unwrap();
+            assert_eq!(freshness, utils::cache::Freshness::Unvouched);
+        }
+
+        // One would make the whole answer no-store. The rest keeps its places.
+        #[tokio::test]
+        async fn a_subtree_leaves_out_a_listing_with_a_symlink_in_it() {
+            let temp = tempfile::tempdir().unwrap();
+            let state = setup_test_env(temp.path());
+            link_file(
+                &temp.path().join("test_file.txt"),
+                &temp.path().join("other_test_dir/link"),
+            );
+
+            let resp = subtree_of(&state, "").await;
+            assert!(!no_store(&resp));
+
+            let bytes = resp.collect().await.unwrap().to_bytes();
+            assert_eq!(
+                descendants(&bytes),
+                vec![
+                    (0, 1, "test_dir".to_owned(), 2),
+                    (1, 0, "nested_test_dir".to_owned(), 1),
+                ]
+            );
+        }
+
         #[tokio::test]
         async fn a_subtree_leaves_out_a_listing_a_generation_overtook() {
             // Folding it in would make the whole answer no-store; leaving it,

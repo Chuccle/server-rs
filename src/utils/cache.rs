@@ -94,6 +94,8 @@ pub struct DirNode {
     own: RawMeta,
     /// In name order.
     children: Box<[(Box<str>, RawMeta)]>,
+    /// Whether any child is a symlink.
+    links: bool,
     weight: usize,
 }
 
@@ -185,7 +187,7 @@ impl DirNode {
     /// need. Taking the directory opened, rather than a path, leaves where it
     /// may be opened from to the caller: the store opens beneath its export
     /// root. Child metadata does not follow symlinks, as with std's
-    /// `DirEntry`.
+    /// `DirEntry`; see [`Self::followed`].
     ///
     /// Blocking: one `metadata` call plus one walk of the entries. The sort and
     /// the listing encode happen here so that no request ever pays for them.
@@ -205,6 +207,11 @@ impl DirNode {
 
         children.sort_unstable_by(|left, right| left.0.cmp(&right.0));
 
+        Ok(Self::of(RawMeta::from_cap(&own_metadata), children))
+    }
+
+    /// `children` in name order.
+    fn of(own: RawMeta, children: Vec<(Box<str>, RawMeta)>) -> Self {
         let listing = flat::listing(&children);
 
         let footprint = listing.len()
@@ -213,12 +220,25 @@ impl DirNode {
                 .map(|child| size_of_val(child) + child.0.len())
                 .sum::<usize>();
 
-        Ok(Self {
+        Self {
             listing,
-            own: RawMeta::from_cap(&own_metadata),
+            own,
+            links: children.iter().any(|(_, meta)| meta.is_link),
             children: children.into_boxed_slice(),
             weight: footprint,
-        })
+        }
+    }
+
+    /// The same directory with what each symlink leads to in its place, by the
+    /// metadata `target` gives for its name. One that leads nowhere it may be
+    /// followed stays as itself.
+    fn followed(&self, target: impl Fn(&str) -> Option<RawMeta>) -> Self {
+        let children = self.children().map(|(name, meta)| {
+            let led_to = if meta.is_link { target(name) } else { None };
+            (name.into(), led_to.unwrap_or(meta))
+        });
+
+        Self::of(self.own, children.collect())
     }
 
     /// The pre-encoded listing. Cloning a [`Bytes`] is a refcount bump.
@@ -552,6 +572,32 @@ impl Store {
             .collect()
     }
 
+    /// `node`, scanned from the directory `key` names, with what the symlinks
+    /// in it lead to in their place, since a client opens an entry by the size
+    /// and kind its listing gave. Those are looked up for each answer, and none
+    /// can be kept: the watcher reports a target changing under its own name.
+    async fn follow(
+        &self,
+        key: &str,
+        node: Arc<DirNode>,
+        freshness: Freshness,
+    ) -> Result<(Arc<DirNode>, Freshness), AppError> {
+        if !node.links {
+            return Ok((node, freshness));
+        }
+
+        let (root, path) = (Arc::clone(&self.root), PathBuf::from(key));
+        let node = spawn_blocking(move || {
+            node.followed(|name| {
+                let metadata = root.metadata(&path.join(name)).ok()?;
+                Some(RawMeta::from_cap(&metadata))
+            })
+        })
+        .await?;
+
+        Ok((Arc::new(node), Freshness::Unvouched))
+    }
+
     /// Serialised listing for a directory.
     ///
     /// # Errors
@@ -560,6 +606,7 @@ impl Store {
     pub async fn directory_listing(&self, raw: &str) -> Result<(Bytes, Freshness), AppError> {
         let key = path::normalize(raw)?;
         let (node, freshness) = self.directory(&key).await?;
+        let (node, freshness) = self.follow(&key, node, freshness).await?;
 
         Ok((node.listing(), freshness))
     }
@@ -593,6 +640,7 @@ impl Store {
     ) -> Result<(Bytes, Freshness), AppError> {
         let key = path::normalize(raw)?;
         let (root, freshness) = self.directory(&key).await?;
+        let (root, freshness) = self.follow(&key, root, freshness).await?;
         let mut remaining = budget.saturating_sub(root.entries());
         let mut levels = vec![(key.into_owned(), root)];
         let mut descendants = Vec::new();
@@ -668,9 +716,15 @@ impl Store {
 
     /// One subdirectory's node for a subtree answer, or `None` if it cannot be
     /// listed, or the feed cannot vouch for it.
+    ///
+    /// It cannot for one with a symlink in it, once that is followed.
     async fn subtree_child(&self, key: &str) -> Option<Arc<DirNode>> {
         let _permit = self.subtree_lookups.acquire().await.ok()?;
         let (node, freshness) = self.directory(key).await.ok()?;
+
+        if node.links {
+            return None;
+        }
 
         (freshness == Freshness::Vouched).then_some(node)
     }
